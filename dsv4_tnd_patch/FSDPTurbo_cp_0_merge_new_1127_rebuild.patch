@@ -1,0 +1,3811 @@
+From 3557bf5d5ba8c7f0f0b4329371a966ec40b0910e Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 19 Dec 2026 02:41:17 +0000
+Subject: [PATCH 1/2] feat: preserve DeepSeek V4 router replay baseline for R3
+
+Snapshot of the supplied working tree before integrating packed attention.
+---
+ docs/zh/features/router_replay.md             |   79 ++
+ docs/zh/training/user_guide.md                |    2 +
+ .../distributed/router_replay/__init__.py     |   28 +
+ .../router_replay/router_replay.py            |  785 +++++++++++++
+ fsdp_turbo/fsdp_turbo.py                      |   42 +-
+ fsdp_turbo/fsdp_turbo_config.py               |   55 +
+ .../models/deepseek/deepseek_v4/modeling.py   |   12 +-
+ .../router_replay/test_router_replay.py       | 1028 +++++++++++++++++
+ .../models/test_deepseek_v4_router_replay.py  |   67 ++
+ 9 files changed, 2095 insertions(+), 3 deletions(-)
+ create mode 100644 docs/zh/features/router_replay.md
+ create mode 100644 fsdp_turbo/distributed/router_replay/__init__.py
+ create mode 100644 fsdp_turbo/distributed/router_replay/router_replay.py
+ create mode 100644 tests/unit_tests/distributed/router_replay/test_router_replay.py
+ create mode 100644 tests/unit_tests/models/test_deepseek_v4_router_replay.py
+
+diff --git a/docs/zh/features/router_replay.md b/docs/zh/features/router_replay.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..2725e3d7c3ad1b85638a4b47c66c1be48ce4e6ba
+--- /dev/null
++++ b/docs/zh/features/router_replay.md
+@@ -0,0 +1,79 @@
++# 路由重放
++
++## 特性说明
++
++MoE模型在强化学习后训练场景下，推理引擎与训练框架之间可能因算子实现或数值舍入差异出现专家路由不一致，导致策略KL散度放大或训练不稳定。Rollout Routing Replay通过在训练前向及激活重计算阶段复用推理侧记录的专家索引，同时保持路由权重对当前路由器输出logits可微，从而消除训练与推理之间的MoE路由偏差。
++
++`fsdp_turbo.distributed.router_replay`提供显式可控的Rollout Routing Replay框架，具有以下特点：
++
++- **显式调用与无隐式算子拦截**：通过根模块`forward_pre_hook`消费`routed_experts`入参，不要求模型`forward`声明额外参数；路由器在选出原生专家索引后显式调用`resolve_router_replay(native_indices)`并基于返回索引重新`gather`权重，避免全局拦截`torch.topk`带来的误匹配风险，同时兼容`softmax`、`sigmoid+bias`、分组top-k及自定义融合门控算子。
++- **显式模块匹配与静态层号映射**：与`ep_plan`、`recompute_plan`等特性一致，由用户通过`apply_modules`显式指定需要接管的主干路由器或MoE模块；静态绑定每个目标的解码层索引（`layer_idx`）与MoE序号（`moe_idx`），路由器内调用`resolve_router_replay(native_indices)`时无需手动传递层号，同时支持全层槽位索引（自动跳过前部Dense层）与仅MoE层紧凑槽位索引。
++- **安全回退与快速失败**：任何包含负值哨兵（`<0`）的token行、以及在`top_k>1`时包含重复专家ID的行（例如推理引擎未录制的序列末位token、多轮tool-call未录制区段及填充样本产生的全0行）均在设备侧自动回退至模型原生路由，零D2H同步开销；激活后若目标模块未调用`resolve_router_replay()`，立即抛出明确异常，杜绝静默失效。
++- **兼容激活重计算与并行切分**：重放状态按静态层号幂等索引，在`torch.utils.checkpoint`（`use_reentrant=True/False`）及FSDPTurbo`recompute_modules`反向重计算期间保持一致；在多模态模型等embedding之后才切分序列的CP/Ulysses（连续或zigzag）场景下，路由器内的控制器会自动按本rank分片切片。
++
++## 配置说明
++
++在YAML配置或`FSDPTurboConfig.distributed.router_replay_plan`中配置`RouterReplayPlanConfig`：
++
++```yaml
++distributed:
++  router_replay_plan:
++    mode: "rollout_routing_replay"   # 可选 "disabled"（默认）或 "rollout_routing_replay"
++    apply_modules:                   # 启用时必填，使用module_name_match模式指定目标路由器或MoE模块
++      - "model.layers.{*}.mlp.gate"  # 若resolve_router_replay写在父级MoE中，请指定父级MoE如 "model.layers.{*}.mlp"
++    num_experts: 128                 # 启用时必填，每层MoE的全局路由专家总数（正整数）
++    validate_routes: false           # 可选，开启后在每次前向校验专家ID合法性（会引入一次D2H同步）
++    collect_metrics: false           # 可选，开启后统计原生路由与重放路由的重合率（match_rate/flip_rate）
++```
++
++配置约束（在`FSDPTurboConfig.__post_init__`中校验）：
++
++- `mode`仅支持`"disabled"`与`"rollout_routing_replay"`。
++- `mode`为`"rollout_routing_replay"`时，`apply_modules`必须为非空字符串列表、`num_experts`必须为正整数，且不能与`distributed.ep_plan.fixed_router: true`、`memory.chunk_batch: true`同时开启。使用`kv_allgather_native: true`且`kv_allgather_parallel_size > 1`时，调用方须按训练token切分路由，并配置`routes_pre_sharded: true`。
++
++## 模型接入方式
++
++在目标路由器或MoE模块的`forward`中显式调用`resolve_router_replay`替换专家索引，并用返回的索引从可微路由分数中`gather`权重：
++
++```python
++from fsdp_turbo.distributed.router_replay import resolve_router_replay
++
++class CustomMoERouter(nn.Module):
++    def forward(self, hidden_states):
++        scores = self.compute_scores(hidden_states)
++        native_indices = self.select_topk(scores, k=self.top_k)
++        # 在apply_modules包装的目标模块内部可省略layer_idx，自动读取当前层静态层号；也可显式传入layer_idx
++        selected_experts = resolve_router_replay(native_indices)
++        weights = scores.gather(-1, selected_experts)
++        return weights, selected_experts
++```
++
++## 训练调用方式
++
++通过`FSDPTurbo(config, model)`完成并行与Rollout Routing Replay装配后，直接向模型传入`routed_experts`关键字参数即可：
++
++```python
++from fsdp_turbo.fsdp_turbo import FSDPTurbo
++
++turbo = FSDPTurbo(config, model)
++# routed_experts形状为[batch, seq, num_layers, top_k]或[tokens, num_layers, top_k]。
++# 取值<0的行，以及top_k>1时包含重复ID的行（如未录制全0行），自动回退至模型原生路由。
++outputs = turbo.model(input_ids=input_ids, attention_mask=attention_mask, routed_experts=routed_experts)
++
++# 不传routed_experts或传入None时自动关闭本次前向的重放，走原生路由。
++ref_outputs = turbo.model(input_ids=input_ids, attention_mask=attention_mask)
++```
++
++若训练循环在step结束时显式释放缓存，可调用`turbo.on_step_end()`。开启`collect_metrics: true`时，可通过`turbo.router_replay_controller.get_metrics()`读取当前micro-batch的`router_replay/match_rate`与`router_replay/flip_rate`。
++
++## 注意事项
++
++- 当`top_k == 1`时，单专家槽位无法通过“重复专家ID”区分未录制全0行与合法专家0，此时调用方须使用`-1`显式标记未录制位置。
++- 当`mode: "rollout_routing_replay"`与激活重计算联用时，请通过`FSDPTurbo`统一装配（`apply_router_replay_modules`位于`apply_recompute_modules`之前），将`router_replay_plan.apply_modules`配在调用`resolve_router_replay`的最内层路由模块（如`mlp.gate`）并将重计算配在其同层或外层（如`model.layers.{*}`）；多次前向后再合并反向的重计算场景须配合`recompute_modules`使用，原生`torch.utils.checkpoint`仅支持单次前向后立即反向的常规流程。
++- 在多模态模型等post-embedding CP场景下，`routed_experts`须传入4D张量`[batch, seq, num_layers, top_k]`且序列长度已对齐到`cp_size`（zigzag布局为`2*cp_size`）的整数倍。
++
++## DeepSeek-V4接入
++
++`DeepseekV4SparseMoeBlock.forward`在Hash与TopK路由选出原生专家后调用`resolve_router_replay`。重放时按返回索引重新收集当前路由器分数，归一化并应用原有缩放系数，保留路由器梯度；未开启重放时使用原生专家索引执行相同的分数计算。该模型的`apply_modules`应设置为`["model.layers.{*}.mlp"]`，`num_experts`应与模型配置一致。
++
++在verl中启用推理侧路由录制和Actor的R3模式，并按本次实验约定检查实际有效响应token的`training/rollout_probs_diff_mean < 0.005`。V2推理运行器通过vLLM已有环境变量`VLLM_USE_V2_MODEL_RUNNER=1`启用，并须传入Ray运行环境。
+diff --git a/docs/zh/training/user_guide.md b/docs/zh/training/user_guide.md
+index d7597a842fd6638db6b18d0dd7d25707c1bc5e2f..6857a8b5d23a7425824e2c90249ddf11ce78887d 100644
+--- a/docs/zh/training/user_guide.md
++++ b/docs/zh/training/user_guide.md
+@@ -140,3 +140,5 @@ MiniMax-M3.1-Flash的稀疏注意力与Lightning Indexer调优项通过`model.mi
+ CPU词表默认启用请求端去重（`dedup`）、设备端跨microbatch合并梯度（`device_merge`）和侧流异步回传梯度（`async_offload`），可分别关闭。`device_merge: true`时保留各microbatch的设备梯度，在裁剪或更新前统一排序合并，再回传唯一行；关闭时可设置`device_sort: true`，对每次回传的行排序，跨microbatch合并仍在CPU执行。`device_sort`默认关闭，与MM一致。启用`prefetch: true`后，各rank可提前调用`finish = embedding.vp_prefetch(ids)`，消费时调用一次`finish()`。此时开启`prefetch_split`会将第二次all-to-all推迟到消费时执行。主机词表关闭预取时，`prefetch_split`不起作用。设备词表要求`prefetch`和`prefetch_split`均关闭。各rank必须以相同顺序发起并完成集合通信。
+ 
+ SparseAdam复用PyTorch稀疏更新公式，动量通过`zeros_like(param)`创建，dtype与词表参数一致，与MM保持一致。
++
++MoE路由重放通过`distributed.router_replay_plan`启用，详见[路由重放](../features/router_replay.md)。
+diff --git a/fsdp_turbo/distributed/router_replay/__init__.py b/fsdp_turbo/distributed/router_replay/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0f137c0b0142d10924307441c2a6893de839705
+--- /dev/null
++++ b/fsdp_turbo/distributed/router_replay/__init__.py
+@@ -0,0 +1,28 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Model-agnostic MoE Rollout Routing Replay."""
++
++from .router_replay import (
++    RouterReplayController,
++    RouterReplayPlanConfig,
++    resolve_router_replay,
++    router_replay_modules,
++)
++
++__all__ = [
++    "RouterReplayController",
++    "RouterReplayPlanConfig",
++    "resolve_router_replay",
++    "router_replay_modules",
++]
+diff --git a/fsdp_turbo/distributed/router_replay/router_replay.py b/fsdp_turbo/distributed/router_replay/router_replay.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..46e947b628dcc067d4ccf125557237fc33fb5964
+--- /dev/null
++++ b/fsdp_turbo/distributed/router_replay/router_replay.py
+@@ -0,0 +1,785 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Explicit MoE Rollout Routing Replay.
++
++Replaces selected expert IDs with rollout decisions via explicit
++:func:`resolve_router_replay` calls inside MoE routers while preserving
++differentiable weight gathering and activation-checkpoint recomputation.
++
++Typical usage through :class:`FSDPTurbo`:
++
++1. Enable ``distributed.router_replay_plan.mode = "rollout_routing_replay"``
++   and specify ``apply_modules`` and ``num_experts``.
++2. Call ``selected = resolve_router_replay(native_indices)`` inside each target
++   router module (or pass an explicit ``layer_idx``).
++3. Pass ``routed_experts`` (shape ``[batch, seq, num_layers, top_k]`` or
++   ``[tokens, num_layers, top_k]``) as a keyword argument to ``model(...)``;
++   the root pre-hook consumes it before the underlying model forward runs.
++4. Positions with negative sentinels (``< 0``) or duplicate top-k rows
++   (when ``top_k > 1``, such as unrecorded all-zero rollout rows) automatically
++   fall back to native routing without host-device synchronization.
++"""
++
++from contextlib import AbstractContextManager, nullcontext
++from contextvars import ContextVar
++from dataclasses import dataclass, field
++import inspect
++import logging
++from typing import Any, Callable, Dict, List, Literal, Optional, Sequence, Tuple
++
++import torch
++from torch import nn
++
++from fsdp_turbo.utils.log import print_rank
++from fsdp_turbo.utils.str_match import module_name_match
++
++logger = logging.getLogger(__name__)
++
++_VALID_ROUTE_DTYPES = (torch.uint8, torch.int16, torch.int32, torch.int64)
++_UNSET = object()
++_ACTIVE_CONTROLLER: ContextVar[Optional["RouterReplayController"]] = ContextVar(
++    "fsdp_turbo_router_replay_controller",
++    default=None,
++)
++_ACTIVE_TARGET: ContextVar[Optional["_RouterTarget"]] = ContextVar(
++    "fsdp_turbo_router_replay_target",
++    default=None,
++)
++
++
++# ---------------------------------------------------------------------------
++# Public API
++# ---------------------------------------------------------------------------
++
++
++@dataclass
++class RouterReplayPlanConfig:
++    """Configuration for MoE Rollout Routing Replay.
++
++    Attributes:
++        mode: Replay mode. ``"disabled"`` leaves routing untouched;
++            ``"rollout_routing_replay"`` replays rollout expert indices passed
++            via ``routed_experts``.
++        apply_modules: ``module_name_match`` patterns selecting target router
++            or MoE modules. Must be non-empty when replay is enabled.
++        num_experts: Total number of routed experts per MoE layer. Required
++            (positive integer) when replay is enabled.
++        validate_routes: When ``True``, check on each forward that every
++            replayed token route consists of distinct in-range expert IDs,
++            all ``-1`` sentinels, or (when ``top_k > 1``) all-zero unrecorded
++            rows. Defaults to ``False`` to avoid per-step D2H syncs.
++        collect_metrics: When ``True``, accumulate per-microbatch routing
++            agreement metrics between native and replayed top-k selections.
++    """
++
++    mode: Literal["disabled", "rollout_routing_replay"] = "disabled"
++    apply_modules: List[str] = field(default_factory=list)
++    num_experts: Optional[int] = None
++    validate_routes: bool = False
++    collect_metrics: bool = False
++    # Caller supplies routes already sliced identically to local input_ids.
++    routes_pre_sharded: bool = False
++
++    @property
++    def enabled(self) -> bool:
++        """Return whether Rollout Routing Replay is enabled."""
++        return self.mode != "disabled"
++
++
++def router_replay_modules(
++    model: nn.Module,
++    plan: RouterReplayPlanConfig,
++    *,
++    cp_rank: int = 0,
++    cp_size: int = 1,
++    zigzag: bool = False,
++) -> Optional["RouterReplayController"]:
++    """Install Rollout Routing Replay hooks onto ``model``.
++
++    Wraps the router/MoE modules matched by ``plan.apply_modules`` so each
++    target automatically binds its controller and static ``layer_idx`` for
++    :func:`resolve_router_replay` (and fails fast if an active forward misses
++    calling it), and registers a prepended root ``forward_pre_hook`` on
++    ``model`` that consumes ``routed_experts`` before the underlying model
++    forward runs.
++
++    Args:
++        model: Root model (typically already parallelized with EP/CP/TP).
++        plan: Validated :class:`RouterReplayPlanConfig`.
++        cp_rank: Context/sequence-parallel rank of this worker.
++        cp_size: Context/sequence-parallel world size.
++        zigzag: Whether CP uses front/back zigzag sequence partitioning.
++
++    Returns:
++        The installed :class:`RouterReplayController`, or ``None`` when disabled.
++    """
++    prev_controller = getattr(model, "_router_replay_controller", None)
++    if isinstance(prev_controller, RouterReplayController):
++        prev_controller.uninstall()
++
++    if not plan.enabled:
++        return None
++
++    targets_and_mods, total_decoder_layers = _resolve_router_targets(model, plan.apply_modules, plan.num_experts)
++    owned_module_ids = _collect_owned_module_ids(model, [target.fqn for target, _ in targets_and_mods])
++    controller = RouterReplayController(
++        [target for target, _ in targets_and_mods],
++        total_decoder_layers,
++        num_experts=plan.num_experts,
++        validate_routes=plan.validate_routes,
++        collect_metrics=plan.collect_metrics,
++        cp_rank=cp_rank,
++        cp_size=cp_size,
++        zigzag=zigzag,
++        owned_module_ids=owned_module_ids,
++    )
++
++    controller.routes_pre_sharded = plan.routes_pre_sharded
++
++    wrapped_modules: List[Tuple[nn.Module, _RouterForwardWrapper]] = []
++    for target, mod in targets_and_mods:
++        wrapper = _RouterForwardWrapper(mod, controller, target)
++        mod.forward = wrapper
++        wrapped_modules.append((mod, wrapper))
++
++    def _root_pre_hook(_module: nn.Module, args: tuple, kwargs: dict):
++        if "routed_experts" in kwargs:
++            # Copy kwargs to avoid mutating the caller's input dictionary.
++            kwargs = dict(kwargs)
++            routed_experts = kwargs.pop("routed_experts")
++            controller.set_routed_experts(routed_experts, device=_find_input_device(args, kwargs))
++        else:
++            controller.clear()
++        return args, kwargs
++
++    root_hook_handle = model.register_forward_pre_hook(_root_pre_hook, with_kwargs=True, prepend=True)
++    controller._attach_installation(model, root_hook_handle, wrapped_modules)
++    setattr(model, "supports_rollout_router_replay", True)
++    setattr(model, "_router_replay_controller", controller)
++
++    print_rank(
++        logger.info,
++        f"[Rollout Routing Replay] Enabled {plan.mode} on {len(targets_and_mods)} MoE router(s) "
++        f"(total_decoder_layers={total_decoder_layers}).",
++    )
++    return controller
++
++
++def resolve_router_replay(
++    native_indices: torch.Tensor,
++    layer_idx: Optional[int] = None,
++    *,
++    controller: Optional["RouterReplayController"] = None,
++) -> torch.Tensor:
++    """Apply active Rollout Routing Replay directly from a custom or fused router.
++
++    Args:
++        native_indices: Native top-k expert indices of shape ``[..., top_k]``.
++        layer_idx: Optional absolute decoder layer index of the calling MoE layer.
++            When omitted inside a wrapped router module, defaults to the active
++            wrapped target's static layer index.
++        controller: Optional explicit controller; defaults to the active wrapped
++            router's controller bound during forward and recomputation.
++
++    Returns:
++        Replayed expert indices with the same shape and dtype as ``native_indices``,
++        or ``native_indices`` unchanged when Rollout Routing Replay is inactive.
++    """
++    if controller is None:
++        controller = _ACTIVE_CONTROLLER.get()
++    if controller is None or not controller.is_active:
++        return native_indices
++    if layer_idx is None:
++        target = _ACTIVE_TARGET.get()
++        if target is None:
++            raise ValueError(
++                "layer_idx must be provided to resolve_router_replay() when called outside a wrapped router module."
++            )
++        return controller.resolve_experts(native_indices, target)
++    return controller.resolve_by_layer_index(native_indices, layer_idx)
++
++
++# ---------------------------------------------------------------------------
++# Core controller
++# ---------------------------------------------------------------------------
++
++
++@dataclass(frozen=True)
++class _RouteSnapshot:
++    """Immutable per-forward replay state captured for checkpoint recomputation."""
++
++    routes: torch.Tensor
++    use_absolute_layer_idx: bool
++    num_tokens: int
++    top_k: int
++    was_3d: bool
++
++
++class _ReplaySnapshotContext(AbstractContextManager):
++    """Re-entrant context binding a frozen route snapshot during checkpoint recompute."""
++
++    def __init__(self, scoped_var: ContextVar[Any], snapshot: Optional[_RouteSnapshot]) -> None:
++        self._scoped_var = scoped_var
++        self._snapshot = snapshot
++        self._tokens: List[Any] = []
++
++    def __enter__(self) -> "_ReplaySnapshotContext":
++        self._tokens.append(self._scoped_var.set(self._snapshot))
++        return self
++
++    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
++        if self._tokens:
++            self._scoped_var.reset(self._tokens.pop())
++
++
++class RouterReplayController:
++    """Per-model state container coordinating Rollout Routing Replay.
++
++    Active routes are stored as an immutable :class:`_RouteSnapshot` per forward
++    and can be frozen into checkpoint recomputation contexts via
++    :meth:`capture_replay_context`, ensuring multiple forwards followed by
++    interleaved backwards always replay their own routes.
++    """
++
++    def __init__(
++        self,
++        targets: Sequence["_RouterTarget"],
++        total_decoder_layers: int,
++        *,
++        num_experts: int,
++        validate_routes: bool = False,
++        collect_metrics: bool = False,
++        cp_rank: int = 0,
++        cp_size: int = 1,
++        zigzag: bool = False,
++        owned_module_ids: Optional[Sequence[int]] = None,
++    ) -> None:
++        self.targets: Tuple[_RouterTarget, ...] = tuple(targets)
++        self.total_decoder_layers = total_decoder_layers
++        self.num_experts = num_experts
++        self.validate_routes = validate_routes
++        self.collect_metrics = collect_metrics
++        self.cp_rank = cp_rank
++        self.cp_size = cp_size
++        self.zigzag = zigzag
++        self.routes_pre_sharded = False
++
++        self._layer_to_target: Dict[int, _RouterTarget] = {t.layer_idx: t for t in self.targets}
++        self._active_snapshot: Optional[_RouteSnapshot] = None
++        self._scoped_snapshot: ContextVar[Any] = ContextVar(
++            f"fsdp_turbo_router_replay_snapshot_{id(self)}",
++            default=_UNSET,
++        )
++        self._resolve_count: int = 0
++        self._matched_slots: Optional[torch.Tensor] = None
++        self._total_slots: Optional[torch.Tensor] = None
++        self._model: Optional[nn.Module] = None
++        self._root_hook_handle: Optional[Any] = None
++        self._wrapped_modules: List[Tuple[nn.Module, "_RouterForwardWrapper"]] = []
++        self._owned_module_ids: set[int] = set(owned_module_ids) if owned_module_ids is not None else set()
++        self._cleanup_hooks: List[Callable[[], None]] = []
++
++    def _current_snapshot(self) -> Optional[_RouteSnapshot]:
++        scoped = self._scoped_snapshot.get()
++        if scoped is not _UNSET:
++            return scoped
++        return self._active_snapshot
++
++    @property
++    def is_active(self) -> bool:
++        """Return whether replay targets are currently armed for this forward or recompute."""
++        return self._current_snapshot() is not None
++
++    @property
++    def num_moe_layers(self) -> int:
++        """Number of configured MoE router layers managed by this controller."""
++        return len(self.targets)
++
++    @property
++    def resolve_count(self) -> int:
++        """Monotonic count of expert-resolution calls on this controller."""
++        return self._resolve_count
++
++    def set_routed_experts(
++        self,
++        routed_experts: Optional[torch.Tensor],
++        *,
++        device: Optional[torch.device] = None,
++    ) -> None:
++        """Arm replay targets for the current micro-batch, or disable when ``None``.
++
++        Args:
++            routed_experts: Integer tensor of logical expert IDs with shape
++                ``[batch, seq, num_layers, top_k]`` or ``[tokens, num_layers, top_k]``.
++                ``num_layers`` may equal either ``total_decoder_layers`` (absolute
++                decoder-layer indexing) or ``num_moe_layers`` (MoE-only indexing).
++                Rows containing ``< 0`` sentinels or duplicate top-k entries
++                (when ``top_k > 1``) fall back to native routing.
++            device: Optional target device for a single upfront H2D transfer.
++        """
++        if routed_experts is None:
++            self.clear()
++            return
++        if not isinstance(routed_experts, torch.Tensor):
++            raise TypeError(f"routed_experts must be a torch.Tensor or None, got {type(routed_experts).__name__}.")
++        if routed_experts.is_nested:
++            raise TypeError(
++                "routed_experts must be a dense tensor of shape [batch, seq, num_layers, top_k] or "
++                "[tokens, num_layers, top_k], not a nested tensor."
++            )
++        if routed_experts.dtype not in _VALID_ROUTE_DTYPES:
++            raise TypeError(
++                f"routed_experts must have integer dtype in {_VALID_ROUTE_DTYPES}, got {routed_experts.dtype}."
++            )
++        if routed_experts.ndim not in (3, 4):
++            raise ValueError(
++                f"routed_experts must be 3D [tokens, num_layers, top_k] or 4D [batch, seq, num_layers, top_k], "
++                f"got shape {tuple(routed_experts.shape)}."
++            )
++
++        num_slots = routed_experts.shape[-2]
++        if num_slots == self.total_decoder_layers:
++            use_absolute_layer_idx = True
++        elif num_slots == self.num_moe_layers:
++            use_absolute_layer_idx = False
++        else:
++            raise ValueError(
++                f"routed_experts has {num_slots} layer slots, expected total_decoder_layers="
++                f"{self.total_decoder_layers} or num_moe_layers={self.num_moe_layers}."
++            )
++
++        routes = routed_experts.detach().clone()
++        if routes.dtype in (torch.uint8, torch.int16):
++            routes = routes.to(dtype=torch.int32)
++        routes_4d = routes.unsqueeze(0) if routes.ndim == 3 else routes
++        # Validate on CPU before H2D when routes start on host to avoid any D2H sync.
++        validated_on_host = self.validate_routes and routes_4d.device.type == "cpu"
++        if validated_on_host:
++            self._validate_routes(routes_4d.reshape(-1, num_slots, routes_4d.shape[-1]), use_absolute_layer_idx)
++        if device is not None and routes_4d.device != device:
++            routes_4d = routes_4d.to(device=device, non_blocking=True)
++        if self.validate_routes and not validated_on_host:
++            self._validate_routes(routes_4d.reshape(-1, num_slots, routes_4d.shape[-1]), use_absolute_layer_idx)
++
++        self._active_snapshot = _RouteSnapshot(
++            routes=routes_4d,
++            use_absolute_layer_idx=use_absolute_layer_idx,
++            num_tokens=int(routes_4d.shape[0] * routes_4d.shape[1]),
++            top_k=int(routes_4d.shape[-1]),
++            was_3d=routes.ndim == 3,
++        )
++        self._matched_slots = None
++        self._total_slots = None
++
++    def capture_replay_context(self, module: Optional[nn.Module] = None) -> AbstractContextManager:
++        """Capture an immutable replay context for checkpoint recomputation of ``module``.
++
++        When ``module`` belongs to this controller's model (or is ``None``), the
++        returned re-entrant context freezes the snapshot active at forward time
++        (including ``None`` for native forwards) so later forwards or
++        :meth:`clear` cannot corrupt recomputation.
++        """
++        if module is not None and self._owned_module_ids and id(module) not in self._owned_module_ids:
++            return nullcontext()
++        return _ReplaySnapshotContext(self._scoped_snapshot, self._active_snapshot)
++
++    def add_cleanup_hook(self, fn: Callable[[], None]) -> None:
++        """Register a callback invoked when :meth:`uninstall` tears down this controller."""
++        self._cleanup_hooks.append(fn)
++
++    def uninstall(self) -> None:
++        """Remove installed hooks, unwrap routers, and run registered cleanup hooks."""
++        if self._root_hook_handle is not None:
++            self._root_hook_handle.remove()
++            self._root_hook_handle = None
++        for mod, wrapper in self._wrapped_modules:
++            if mod.forward is wrapper:
++                mod.forward = wrapper._orig_forward
++        self._wrapped_modules.clear()
++        self._owned_module_ids.clear()
++        for cleanup in self._cleanup_hooks:
++            cleanup()
++        self._cleanup_hooks.clear()
++        if self._model is not None and getattr(self._model, "_router_replay_controller", None) is self:
++            delattr(self._model, "_router_replay_controller")
++            if hasattr(self._model, "supports_rollout_router_replay"):
++                delattr(self._model, "supports_rollout_router_replay")
++        self._model = None
++        self.clear()
++
++    def _attach_installation(
++        self,
++        model: nn.Module,
++        root_hook_handle: Any,
++        wrapped_modules: List[Tuple[nn.Module, "_RouterForwardWrapper"]],
++    ) -> None:
++        self._model = model
++        self._root_hook_handle = root_hook_handle
++        self._wrapped_modules = wrapped_modules
++
++    def resolve_experts(self, native_indices: torch.Tensor, target: "_RouterTarget") -> torch.Tensor:
++        """Return replayed expert IDs aligned with ``native_indices`` and safe fallbacks."""
++        snapshot = self._current_snapshot()
++        if snapshot is None:
++            return native_indices
++        if native_indices.shape[-1] != snapshot.top_k:
++            raise ValueError(
++                f"Router {target.fqn} produced top_k={native_indices.shape[-1]}, "
++                f"but routed_experts has top_k={snapshot.top_k}."
++            )
++
++        slot_idx = target.layer_idx if snapshot.use_absolute_layer_idx else target.moe_idx
++        replayed_indices = snapshot.routes[:, :, slot_idx, :]
++        global_tokens = int(replayed_indices.shape[0] * replayed_indices.shape[1])
++        local_tokens = native_indices.numel() // snapshot.top_k
++        if global_tokens != local_tokens:
++            if self.routes_pre_sharded:
++                raise ValueError(
++                    f"Pre-sharded routed_experts has {global_tokens} tokens, but local router "
++                    f"{target.fqn} has {local_tokens}; refusing a second CP slice."
++                )
++            if self.cp_size > 1 and global_tokens == local_tokens * self.cp_size:
++                if snapshot.was_3d:
++                    raise ValueError(
++                        "Post-embedding CP slicing requires 4D routed_experts "
++                        "[batch, seq, num_layers, top_k] instead of flattened 3D [tokens, num_layers, top_k]."
++                    )
++                replayed_indices = _slice_sequence_for_cp(replayed_indices, self.cp_rank, self.cp_size, self.zigzag)
++            else:
++                raise ValueError(
++                    f"routed_experts token count {global_tokens} does not match router {target.fqn} "
++                    f"token count {local_tokens} (cp_size={self.cp_size})."
++                )
++
++        replayed_indices = replayed_indices.reshape(native_indices.shape)
++        if replayed_indices.device != native_indices.device:
++            replayed_indices = replayed_indices.to(device=native_indices.device)
++
++        # Evaluate sentinel/duplicate fallbacks on int32 before casting to int64 for NPU efficiency.
++        fallback_mask = (replayed_indices < 0).any(dim=-1, keepdim=True)
++        if snapshot.top_k > 1:
++            sorted_replayed = torch.sort(replayed_indices, dim=-1).values
++            has_duplicate = (sorted_replayed[..., 1:] == sorted_replayed[..., :-1]).any(dim=-1, keepdim=True)
++            fallback_mask = fallback_mask | has_duplicate
++        if replayed_indices.dtype != native_indices.dtype:
++            replayed_indices = replayed_indices.to(dtype=native_indices.dtype)
++        selected_indices = torch.where(fallback_mask, native_indices, replayed_indices)
++        self._resolve_count += 1
++
++        if self.collect_metrics and not _is_backward_recompute():
++            replayed_mask = (~fallback_mask.squeeze(-1)).reshape(-1)
++            native_flat = native_indices.detach().reshape(-1, snapshot.top_k)
++            selected_flat = selected_indices.detach().reshape(-1, snapshot.top_k)
++            # Order-insensitive top-k overlap across active tokens.
++            overlap = (native_flat.unsqueeze(-1) == selected_flat.unsqueeze(-2)).any(dim=-1)
++            matched = (overlap & replayed_mask.unsqueeze(-1)).sum(dtype=torch.int64)
++            total = replayed_mask.sum(dtype=torch.int64) * snapshot.top_k
++            if self._matched_slots is None:
++                self._matched_slots = matched
++                self._total_slots = total
++            else:
++                self._matched_slots = self._matched_slots + matched
++                self._total_slots = self._total_slots + total
++        return selected_indices
++
++    def resolve_by_layer_index(
++        self,
++        native_indices: torch.Tensor,
++        layer_idx: int,
++    ) -> torch.Tensor:
++        """Resolve replay indices by absolute decoder ``layer_idx`` for custom/fused routers."""
++        snapshot = self._current_snapshot()
++        if snapshot is None:
++            return native_indices
++        if layer_idx < 0:
++            raise ValueError(f"layer_idx must be non-negative, got {layer_idx}.")
++        target = self._layer_to_target.get(layer_idx)
++        if target is None:
++            if not snapshot.use_absolute_layer_idx:
++                raise ValueError(
++                    f"Layer {layer_idx} is not registered in RouterReplayController "
++                    f"and compact MoE-only indexing cannot infer its MoE slot."
++                )
++            num_slots = snapshot.routes.shape[2]
++            if layer_idx >= num_slots:
++                raise ValueError(f"layer_idx={layer_idx} is out of range for routed_experts with {num_slots} slots.")
++            target = _RouterTarget(
++                fqn=f"layer.{layer_idx}",
++                layer_idx=layer_idx,
++                moe_idx=layer_idx,
++                num_experts=self.num_experts,
++            )
++        return self.resolve_experts(native_indices, target)
++
++    def get_metrics(self) -> Dict[str, float]:
++        """Return routing agreement metrics accumulated during the last forward pass."""
++        if self._total_slots is None:
++            return {}
++        total = int(self._total_slots.item())
++        if total == 0:
++            return {}
++        matched = int(self._matched_slots.item())
++        match_rate = matched / total
++        return {
++            "router_replay/match_rate": match_rate,
++            "router_replay/flip_rate": 1.0 - match_rate,
++        }
++
++    def clear(self) -> None:
++        """Release active micro-batch routes and reset per-microbatch metrics."""
++        self._active_snapshot = None
++        self._matched_slots = None
++        self._total_slots = None
++
++    def _validate_routes(self, flat_routes: torch.Tensor, use_absolute_layer_idx: bool) -> None:
++        if not self.targets:
++            return
++        top_k = flat_routes.shape[-1]
++        slot_indices = [target.layer_idx if use_absolute_layer_idx else target.moe_idx for target in self.targets]
++        # Vectorize validation across all managed layers so accelerator checks need at most one D2H sync.
++        moe_routes = flat_routes[:, slot_indices, :]
++        all_sentinel = (moe_routes < 0).all(dim=-1)
++        any_sentinel = (moe_routes < 0).any(dim=-1)
++        # When top_k > 1, all-zero rows denote unrecorded positions (e.g. final token / filler).
++        unrecorded_zero = (moe_routes == 0).all(dim=-1) if top_k > 1 else torch.zeros_like(all_sentinel)
++        replayed_mask = ~(all_sentinel | unrecorded_zero)
++
++        invalid = (any_sentinel & ~all_sentinel) | (replayed_mask & (moe_routes >= self.num_experts).any(dim=-1))
++        if top_k > 1:
++            sorted_routes = torch.sort(moe_routes, dim=-1).values
++            has_duplicate = (sorted_routes[..., 1:] == sorted_routes[..., :-1]).any(dim=-1)
++            invalid = invalid | (replayed_mask & has_duplicate)
++
++        invalid_per_layer = invalid.any(dim=0)
++        if bool(invalid_per_layer.any().item()):
++            bad_idx = int(torch.nonzero(invalid_per_layer, as_tuple=False)[0].item())
++            target = self.targets[bad_idx]
++            raise ValueError(
++                f"Invalid routed_experts detected at layer_idx={target.layer_idx} ({target.fqn}): "
++                f"expected distinct IDs in [0, {target.num_experts}), all -1 sentinels, or all-zero unrecorded rows."
++            )
++
++
++# ---------------------------------------------------------------------------
++# Router wrapper
++# ---------------------------------------------------------------------------
++
++
++class _RouterForwardWrapper:
++    """Callable wrapper replacing ``router.forward`` while preserving its signature."""
++
++    def __init__(self, module: nn.Module, controller: RouterReplayController, target: "_RouterTarget") -> None:
++        self._module = module
++        self._orig_forward = module.forward
++        self.controller = controller
++        self.target = target
++        self.__signature__ = inspect.signature(self._orig_forward)
++
++    def __call__(self, *args, **kwargs):
++        if not self.controller.is_active:
++            return self._orig_forward(*args, **kwargs)
++        resolve_count_before = self.controller.resolve_count
++        controller_token = _ACTIVE_CONTROLLER.set(self.controller)
++        target_token = _ACTIVE_TARGET.set(self.target)
++        try:
++            out = self._orig_forward(*args, **kwargs)
++        finally:
++            _ACTIVE_TARGET.reset(target_token)
++            _ACTIVE_CONTROLLER.reset(controller_token)
++
++        if self.controller.resolve_count == resolve_count_before:
++            raise RuntimeError(
++                f"Rollout Routing Replay was active for {self.target.fqn!r} (layer_idx={self.target.layer_idx}), "
++                "but resolve_router_replay() was not called during its forward pass. Call "
++                "resolve_router_replay(native_indices) inside the wrapped router module."
++            )
++        return out
++
++
++# ---------------------------------------------------------------------------
++# Target resolution and tensor helpers
++# ---------------------------------------------------------------------------
++
++
++@dataclass(frozen=True)
++class _RouterTarget:
++    """Static metadata binding a wrapped router module to its layer slots."""
++
++    fqn: str
++    layer_idx: int
++    moe_idx: int
++    num_experts: int
++
++
++def _resolve_router_targets(
++    model: nn.Module,
++    apply_modules: Sequence[str],
++    num_experts: Optional[int],
++) -> Tuple[List[Tuple[_RouterTarget, nn.Module]], int]:
++    """Match explicitly configured router/MoE modules and bind static layer indices."""
++    if not apply_modules:
++        raise ValueError(
++            "distributed.router_replay_plan.apply_modules must be non-empty when router replay is enabled."
++        )
++    if not isinstance(num_experts, int) or isinstance(num_experts, bool) or num_experts <= 0:
++        raise ValueError(
++            "distributed.router_replay_plan.num_experts must be a positive integer when router replay is enabled."
++        )
++
++    raw_targets: List[Tuple[str, nn.Module]] = []
++    seen_ids: set[int] = set()
++    named = list(model.named_modules())
++
++    for pattern in apply_modules:
++        for name, mod in named:
++            if module_name_match(pattern, name) and id(mod) not in seen_ids:
++                seen_ids.add(id(mod))
++                raw_targets.append((name, mod))
++
++    if not raw_targets:
++        raise RuntimeError(
++            f"Rollout Routing Replay matched no modules for apply_modules={list(apply_modules)!r}. "
++            "Check module paths against model.named_modules()."
++        )
++
++    candidate_slots = [_find_layer_slot_candidates(model, fqn) for fqn, _ in raw_targets]
++    has_resolved = any(bool(slots) for slots in candidate_slots)
++    has_unresolved = any(not slots for slots in candidate_slots)
++    if has_resolved and has_unresolved:
++        unresolved_fqns = [fqn for (fqn, _), slots in zip(raw_targets, candidate_slots) if not slots]
++        raise ValueError(
++            "Rollout Routing Replay cannot mix modules inside nn.ModuleList layers with modules whose "
++            f"layer index cannot be determined: {unresolved_fqns!r}."
++        )
++
++    chosen_depth = 0
++    if has_resolved:
++        max_common_depth = min(len(slots) for slots in candidate_slots)
++        for depth in range(max_common_depth):
++            depth_indices = [slots[depth][0] for slots in candidate_slots]
++            if len(set(depth_indices)) == len(depth_indices):
++                chosen_depth = depth
++                break
++
++    resolved: List[Tuple[Optional[int], Optional[int], str, nn.Module]] = []
++    for (fqn, mod), slots in zip(raw_targets, candidate_slots):
++        layer_idx, container_len = slots[chosen_depth] if slots else (None, None)
++        resolved.append((layer_idx, container_len, fqn, mod))
++
++    if has_resolved:
++        resolved.sort(key=lambda item: item[0])
++        layer_indices = [int(item[0]) for item in resolved]
++        if len(set(layer_indices)) != len(layer_indices):
++            raise ValueError(
++                f"Rollout Routing Replay matched multiple target modules for the same layer_idx: {layer_indices}."
++            )
++        container_lens = [item[1] for item in resolved if item[1] is not None]
++        max_container_len = max(container_lens, default=0)
++        max_layer_bound = max(layer_indices) + 1
++        total_decoder_layers = max(max_container_len, max_layer_bound)
++    else:
++        layer_indices = list(range(len(resolved)))
++        total_decoder_layers = len(resolved)
++
++    targets: List[Tuple[_RouterTarget, nn.Module]] = []
++    for moe_idx, ((_, _, fqn, mod), layer_idx) in enumerate(zip(resolved, layer_indices)):
++        targets.append((_RouterTarget(fqn=fqn, layer_idx=layer_idx, moe_idx=moe_idx, num_experts=num_experts), mod))
++    return targets, total_decoder_layers
++
++
++def _collect_owned_module_ids(model: nn.Module, target_fqns: Sequence[str]) -> set[int]:
++    """Collect module IDs for ``model`` and every ancestor along each target FQN."""
++    owned: set[int] = {id(model)}
++    for fqn in target_fqns:
++        if not fqn:
++            continue
++        parts = fqn.split(".")
++        for end in range(1, len(parts) + 1):
++            prefix = ".".join(parts[:end])
++            owned.add(id(model.get_submodule(prefix)))
++    return owned
++
++
++def _find_layer_slot_candidates(model: nn.Module, fqn: str) -> List[Tuple[int, int]]:
++    """Collect candidate ``(layer_idx, container_len)`` slots from ``nn.ModuleList`` ancestors.
++
++    If any ancestor entry declares an explicit non-negative integer ``layer_idx``
++    attribute, returns the innermost such ``[(layer_idx, len(container))]``
++    immediately (skipping inner sub-lists such as ``routers.0`` that lack
++    ``layer_idx``). Otherwise returns positional slots ordered from innermost to
++    outermost ``nn.ModuleList``.
++    """
++    parts = fqn.split(".")
++    positional_slots: List[Tuple[int, int]] = []
++    for idx in range(len(parts) - 1, -1, -1):
++        if not parts[idx].isdigit():
++            continue
++        container_fqn = ".".join(parts[:idx])
++        container = model if not container_fqn else model.get_submodule(container_fqn)
++        if isinstance(container, nn.ModuleList):
++            slot_idx = int(parts[idx])
++            layer_module = container[slot_idx]
++            layer_idx = getattr(layer_module, "layer_idx", None)
++            if isinstance(layer_idx, int) and not isinstance(layer_idx, bool) and layer_idx >= 0:
++                return [(layer_idx, len(container))]
++            positional_slots.append((slot_idx, len(container)))
++    return positional_slots
++
++
++def _find_layer_slot(model: nn.Module, fqn: str) -> Tuple[Optional[int], Optional[int]]:
++    """Return the primary ``(layer_idx, container_len)`` slot for ``fqn``."""
++    candidates = _find_layer_slot_candidates(model, fqn)
++    return candidates[0] if candidates else (None, None)
++
++
++def _slice_sequence_for_cp(
++    tensor: torch.Tensor,
++    cp_rank: int,
++    cp_size: int,
++    zigzag: bool,
++) -> torch.Tensor:
++    """Slice sequence dimension ``dim=1`` of ``[batch, seq, ...]`` for post-embedding CP layouts."""
++    if cp_size <= 1:
++        return tensor
++    seq_len = tensor.shape[1]
++    if not zigzag:
++        if seq_len % cp_size != 0:
++            raise ValueError(f"Sequence length {seq_len} is not divisible by cp_size={cp_size}.")
++        chunk = seq_len // cp_size
++        return tensor.narrow(1, cp_rank * chunk, chunk)
++    parts = 2 * cp_size
++    if seq_len % parts != 0:
++        raise ValueError(f"Sequence length {seq_len} is not divisible by 2 * cp_size={parts} for zigzag CP.")
++    chunk = seq_len // parts
++    head = tensor.narrow(1, cp_rank * chunk, chunk)
++    tail = tensor.narrow(1, (parts - 1 - cp_rank) * chunk, chunk)
++    return torch.cat((head, tail), dim=1)
++
++
++def _find_input_device(args: tuple, kwargs: dict) -> Optional[torch.device]:
++    for key in ("input_ids", "inputs_embeds", "hidden_states"):
++        val = kwargs.get(key)
++        if isinstance(val, torch.Tensor):
++            return val.device
++    for val in args:
++        if isinstance(val, torch.Tensor):
++            return val.device
++    for val in kwargs.values():
++        if isinstance(val, torch.Tensor):
++            return val.device
++    return None
++
++
++def _is_backward_recompute() -> bool:
++    return torch._C._current_graph_task_id() != -1
+diff --git a/fsdp_turbo/fsdp_turbo.py b/fsdp_turbo/fsdp_turbo.py
+index 2fd4ca58061a82b2890f6c4a9b69d57e3b601239..baeada2e7b39401540d874d0750f6386d99ba1a8 100644
+--- a/fsdp_turbo/fsdp_turbo.py
++++ b/fsdp_turbo/fsdp_turbo.py
+@@ -14,6 +14,7 @@
+ 
+ from functools import partial
+ from typing import TYPE_CHECKING
++import weakref
+ import torch
+ 
+ from fsdp_turbo.distributed.expert_parallel.expert_fully_shard_parallel import (
+@@ -37,7 +38,10 @@ from fsdp_turbo.distributed.context_parallel.kcp.kcp_context_parallel import (
+     kcp_context_parallelize_modules,
+ )
+ from fsdp_turbo.distributed.context_parallel.patch import apply_cp_loss_patches
+-from fsdp_turbo.memory.recompute.recompute import RecomputePlanConfig, recompute_modules
++from fsdp_turbo.memory.recompute.recompute import (
++    RecomputePlanConfig, recompute_modules, register_replay_context, unregister_replay_context,
++)
++from fsdp_turbo.distributed.router_replay import RouterReplayController, router_replay_modules
+ from fsdp_turbo.memory.swap.swap_manager import SwapManager
+ from fsdp_turbo.fsdp_turbo_config import FSDPTurboConfig, uses_hybrid_cp_zigzag_layout
+ from fsdp_turbo.distributed.expert_parallel.expert_parallel import (
+@@ -63,6 +67,7 @@ class FSDPTurbo(torch.nn.Module):
+         self.config = config
+         self.model = model
+         self.swap_manager: SwapManager | None = None
++        self.router_replay_controller: RouterReplayController | None = None
+ 
+         self.parallel_state = init_parallel_state(self.config)
+         self.apply_quantization_modules()
+@@ -72,6 +77,7 @@ class FSDPTurbo(torch.nn.Module):
+         self.apply_module_patches()
+         self.apply_ep_modules()
+         self.apply_vp_modules()
++        self.apply_router_replay_modules()
+         self.apply_pre_fsdp_module_hooks()
+         self.apply_recompute_modules()
+         self.apply_swap_activation_modules()
+@@ -232,6 +238,35 @@ class FSDPTurbo(torch.nn.Module):
+             self.config.distributed.fsdp_plan,
+         )
+ 
++    def apply_router_replay_modules(self) -> None:
++        """Install model-agnostic MoE Rollout Routing Replay hooks before recompute/FSDP."""
++        plan = self.config.distributed.router_replay_plan
++        if not plan.enabled:
++            return
++        cp_size = self.parallel_state.get_cp_group_size()
++        cp_rank = self.parallel_state.get_cp_rank() if cp_size > 1 else 0
++        controller = router_replay_modules(
++            self.model,
++            plan,
++            cp_rank=cp_rank,
++            cp_size=cp_size,
++            zigzag=uses_hybrid_cp_zigzag_layout(self.config.distributed.cp_plan),
++        )
++        self.router_replay_controller = controller
++        if controller is not None:
++            from contextlib import nullcontext
++
++            controller_ref = weakref.ref(controller)
++
++            def _replay_context_factory(module):
++                ctrl = controller_ref()
++                return nullcontext() if ctrl is None else ctrl.capture_replay_context(module)
++
++            register_replay_context(_replay_context_factory)
++            finalizer = weakref.finalize(controller, unregister_replay_context, _replay_context_factory)
++            controller.add_cleanup_hook(finalizer)
++
++
+     def apply_module_patches(self):
+         """Apply configured replacements before FSDP wraps the model.
+ 
+@@ -332,6 +367,8 @@ class FSDPTurbo(torch.nn.Module):
+         """
+         if self.swap_manager is not None:
+             self.swap_manager.step_end()
++        if self.router_replay_controller is not None:
++            self.router_replay_controller.clear()
+ 
+     def _capture_tp_info_on_mx_linear(self):
+         quantization_plan = self.config.quantization.quantization_plan
+@@ -385,3 +422,6 @@ class FSDPTurbo(torch.nn.Module):
+         runtime = getattr(self.model, "_moonep_runtime", None)
+         if runtime is not None:
+             runtime.close()
++        if self.router_replay_controller is not None:
++            self.router_replay_controller.uninstall()
++            self.router_replay_controller = None
+diff --git a/fsdp_turbo/fsdp_turbo_config.py b/fsdp_turbo/fsdp_turbo_config.py
+index 78d817ba9f1a91cf996b3a328da006f0be7a8cd9..040a640bdb776a82f0f2a479dd57136d9282bc89 100644
+--- a/fsdp_turbo/fsdp_turbo_config.py
++++ b/fsdp_turbo/fsdp_turbo_config.py
+@@ -29,6 +29,7 @@ from fsdp_turbo.utils.env import get_world_size
+ from fsdp_turbo.utils.log import print_rank
+ from fsdp_turbo.utils.str_match import module_name_match
+ 
++from fsdp_turbo.distributed.router_replay import RouterReplayPlanConfig
+ from fsdp_turbo.memory.recompute.recompute import RecomputePlanConfig
+ from fsdp_turbo.memory.op_replay.op_replay import OpReplayScopeConfig
+ from fsdp_turbo.memory.swap.swap_manager import SwapPlanConfig
+@@ -617,6 +618,7 @@ class DistributedConfig:
+     # Give independent parallel dimensions separate communication groups.
+     split_com_groups: bool = False
+     kda_p2p_parallel_size: int = 1
++    router_replay_plan: Optional[RouterReplayPlanConfig] = None
+ 
+ 
+ @dataclass
+@@ -735,6 +737,7 @@ class FSDPTurboConfig:
+         self.validate_cp_config()
+         self.validate_module_patches()
+         self.validate_ep_config()
++        self.validate_router_replay_config()
+         self.validate_engram_config()
+         self.validate_chunk_batch_config()
+         self.validate_swap_activation_config()
+@@ -1581,6 +1584,58 @@ class FSDPTurboConfig:
+                 if pattern not in fsdp_plan.ignored_modules:
+                     fsdp_plan.ignored_modules.append(pattern)
+ 
++    def validate_router_replay_config(self) -> None:
++        """Validate distributed.router_replay_plan settings."""
++        plan = self.distributed.router_replay_plan
++        if plan is None:
++            plan = RouterReplayPlanConfig()
++            self.distributed.router_replay_plan = plan
++        if not isinstance(plan, RouterReplayPlanConfig):
++            raise ValueError("distributed.router_replay_plan must be a RouterReplayPlanConfig instance.")
++        if plan.mode not in ("disabled", "rollout_routing_replay"):
++            raise ValueError(
++                f"Unsupported distributed.router_replay_plan.mode: {plan.mode!r}; "
++                "expected 'disabled' or 'rollout_routing_replay'."
++            )
++        if not isinstance(plan.apply_modules, list) or not all(
++            isinstance(pattern, str) and pattern.strip() for pattern in plan.apply_modules
++        ):
++            raise ValueError("distributed.router_replay_plan.apply_modules must be a list of non-empty strings.")
++        if plan.enabled and not plan.apply_modules:
++            raise ValueError(
++                "distributed.router_replay_plan.apply_modules must be non-empty when router replay is enabled."
++            )
++        if plan.num_experts is not None and (
++            not isinstance(plan.num_experts, int) or isinstance(plan.num_experts, bool) or plan.num_experts <= 0
++        ):
++            raise ValueError("distributed.router_replay_plan.num_experts must be a positive integer.")
++        if plan.enabled and plan.num_experts is None:
++            raise ValueError(
++                "distributed.router_replay_plan.num_experts must be a positive integer when router replay is enabled."
++            )
++        if not isinstance(plan.validate_routes, bool):
++            raise ValueError("distributed.router_replay_plan.validate_routes must be a boolean.")
++        if not isinstance(plan.collect_metrics, bool):
++            raise ValueError("distributed.router_replay_plan.collect_metrics must be a boolean.")
++        if not isinstance(plan.routes_pre_sharded, bool):
++            raise ValueError("distributed.router_replay_plan.routes_pre_sharded must be a boolean.")
++        if plan.enabled and self.distributed.ep_plan.fixed_router:
++            raise ValueError("distributed.router_replay_plan cannot be enabled together with ep_plan.fixed_router.")
++        if plan.enabled and self.memory.chunk_batch:
++            raise ValueError("distributed.router_replay_plan cannot be enabled together with memory.chunk_batch.")
++        if (
++            plan.enabled
++            and self.distributed.cp_plan is not None
++            and self.distributed.cp_plan.kv_allgather_native
++            and self.distributed.kv_allgather_parallel_size > 1
++            and not plan.routes_pre_sharded
++        ):
++            raise ValueError(
++                "distributed.router_replay_plan requires routes_pre_sharded=True with "
++                "cp_plan.kv_allgather_native when kv_allgather_parallel_size > 1."
++            )
++
++
+     def validate_engram_config(self) -> None:
+         """Validate the topology required by Host-offload Engram."""
+         backend = self.model.engram_storage_backend
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
+index 94d5c1d6e2584edea01991acbd1d91c76305d063..377cea4a8f2f50913bbfab71fe38816860f5af37 100755
+--- a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
+@@ -1101,6 +1101,7 @@ class DeepseekV4SparseMoeBlock(HFDeepseekV4SparseMoeBlock):
+         self.shared_experts = DeepseekV4MLP(config)
+ 
+     def forward(self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None = None) -> torch.Tensor:
++        """Mix experts with replayed routes and differentiable router scores."""
+         # Stock flow (routing + shared-expert mixing), but the routed-expert
+         # accumulate runs in FP32 (reference semantics) and can therefore come
+         # out wider than the block input. The stock DecoderLayer expects the
+@@ -1110,9 +1111,16 @@ class DeepseekV4SparseMoeBlock(HFDeepseekV4SparseMoeBlock):
+         residual = hidden_states
+         flat = hidden_states.view(-1, hidden_dim)
+         if self.is_hash:
+-            _, weights, indices = self.gate(hidden_states, input_ids)
++            logits, weights, indices = self.gate(hidden_states, input_ids)
+         else:
+-            _, weights, indices = self.gate(hidden_states)
++            logits, weights, indices = self.gate(hidden_states)
++        from fsdp_turbo.distributed.router_replay import resolve_router_replay
++
++        indices = resolve_router_replay(indices)
++        scores = self.gate.score_fn(logits)
++        weights = scores.gather(1, indices.long())
++        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
++        weights = weights * self.gate.routed_scaling_factor
+         routed = self.experts(flat, indices, weights).view(batch, seq_len, hidden_dim)
+         return (routed + self.shared_experts(residual)).to(hidden_states.dtype)
+ 
+diff --git a/tests/unit_tests/distributed/router_replay/test_router_replay.py b/tests/unit_tests/distributed/router_replay/test_router_replay.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..186c975cbba9eddf2104044515f28b5c282aa2ad
+--- /dev/null
++++ b/tests/unit_tests/distributed/router_replay/test_router_replay.py
+@@ -0,0 +1,1028 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Unit tests for explicit MoE Rollout Routing Replay."""
++
++import gc
++import weakref
++
++import pytest
++import torch
++from torch import nn
++import torch.nn.functional as F
++from torch.utils.checkpoint import checkpoint
++
++from fsdp_turbo.distributed.router_replay import (
++    RouterReplayPlanConfig,
++    resolve_router_replay,
++    router_replay_modules,
++)
++from fsdp_turbo.fsdp_turbo_config import (
++    CPPlanConfig,
++    ChunkBatchPlanConfig,
++    DistributedConfig,
++    EPPlanConfig,
++    FSDPTurboConfig,
++    MemoryConfig,
++    _dict_to_dataclass,
++)
++from fsdp_turbo.memory.recompute.recompute import (
++    RecomputePlanConfig,
++    recompute_modules,
++    register_replay_context,
++    unregister_replay_context,
++)
++
++
++# ---------------------------------------------------------------------------
++def _forward_to(module: nn.Module):
++    def _forward(hidden_states: torch.Tensor):
++        return module(hidden_states)
++
++    return _forward
++
++
++# Minimal synthetic MoE models representing the major router families
++# ---------------------------------------------------------------------------
++
++
++class _SimpleExperts(nn.Module):
++    def __init__(self, num_experts: int, hidden_dim: int) -> None:
++        super().__init__()
++        self.num_experts = num_experts
++        self.weight = nn.Parameter(torch.randn(num_experts, hidden_dim, hidden_dim) * 0.1)
++
++    def forward(
++        self,
++        hidden_states: torch.Tensor,
++        top_k_index: torch.Tensor,
++        top_k_weights: torch.Tensor,
++    ) -> torch.Tensor:
++        orig_shape = hidden_states.shape
++        x = hidden_states.reshape(-1, orig_shape[-1])
++        idx = top_k_index.reshape(-1, top_k_index.shape[-1])
++        w = top_k_weights.reshape(-1, top_k_weights.shape[-1])
++        out = torch.zeros_like(x)
++        for slot in range(idx.shape[-1]):
++            expert_w = self.weight[idx[:, slot]]
++            contrib = torch.bmm(x.unsqueeze(1), expert_w).squeeze(1)
++            out = out + contrib * w[:, slot].unsqueeze(-1)
++        return out.reshape(orig_shape)
++
++
++class _SoftmaxTopKRouter(nn.Module):
++    """Qwen3 / Qwen3.5 / Mixtral style: consumes both values and indices from torch.topk."""
++
++    def __init__(self, hidden_dim: int, num_experts: int, top_k: int) -> None:
++        super().__init__()
++        self.num_experts = num_experts
++        self.top_k = top_k
++        self.weight = nn.Parameter(torch.randn(num_experts, hidden_dim) * 0.2)
++
++    def forward(self, hidden_states: torch.Tensor):
++        flat = hidden_states.reshape(-1, hidden_states.shape[-1])
++        logits = F.linear(flat, self.weight)
++        probs = F.softmax(logits.float(), dim=-1)
++        _, top_indices = torch.topk(probs, self.top_k, dim=-1)
++        top_indices = resolve_router_replay(top_indices)
++        top_values = probs.gather(-1, top_indices)
++        top_values = top_values / top_values.sum(dim=-1, keepdim=True)
++        return logits, top_values.to(logits.dtype), top_indices
++
++
++class _GroupedSigmoidRouter(nn.Module):
++    """DeepSeek-V3 / GLM-5.3 / Kimi style: group topk + bias + unbiased scores.gather."""
++
++    def __init__(self, hidden_dim: int, num_experts: int, top_k: int, num_group: int, topk_group: int) -> None:
++        super().__init__()
++        self.num_experts = num_experts
++        self.top_k = top_k
++        self.num_group = num_group
++        self.topk_group = topk_group
++        self.routed_scaling_factor = 2.0
++        self.weight = nn.Parameter(torch.randn(num_experts, hidden_dim) * 0.2)
++        self.register_buffer("e_score_correction_bias", torch.linspace(-0.5, 0.5, num_experts))
++
++    def forward(self, hidden_states: torch.Tensor):
++        flat = hidden_states.reshape(-1, hidden_states.shape[-1])
++        logits = F.linear(flat.float(), self.weight.float())
++        scores = logits.sigmoid()
++        choice = scores + self.e_score_correction_bias
++        group_scores = choice.view(-1, self.num_group, self.num_experts // self.num_group).topk(2, dim=-1)[0].sum(-1)
++        group_idx = torch.topk(group_scores, k=self.topk_group, dim=-1, sorted=False)[1]
++        group_mask = torch.zeros_like(group_scores).scatter_(1, group_idx, 1.0)
++        allowed = (
++            group_mask.unsqueeze(-1)
++            .expand(-1, self.num_group, self.num_experts // self.num_group)
++            .reshape(-1, self.num_experts)
++            .bool()
++        )
++        masked_choice = choice.masked_fill(~allowed, float("-inf"))
++        top_indices = torch.topk(masked_choice, k=self.top_k, dim=-1, sorted=False)[1]
++        top_indices = resolve_router_replay(top_indices)
++        top_weights = scores.gather(1, top_indices)
++        top_weights = top_weights / (top_weights.sum(dim=-1, keepdim=True) + 1e-20)
++        return logits, top_weights * self.routed_scaling_factor, top_indices
++
++
++class _BareLinearGateMoE(nn.Module):
++    """Step5 / Qwen2-MoE style: gate is nn.Linear, topk runs on 3D [B, S, E] in parent MoE."""
++
++    def __init__(self, hidden_dim: int, num_experts: int, top_k: int) -> None:
++        super().__init__()
++        self.num_experts = num_experts
++        self.top_k = top_k
++        self.gate = nn.Linear(hidden_dim, num_experts, bias=False)
++        self.register_buffer("router_bias", torch.linspace(-0.3, 0.3, num_experts))
++        self.experts = _SimpleExperts(num_experts, hidden_dim)
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        logits = F.linear(hidden_states.float(), self.gate.weight.float())
++        scores = torch.sigmoid(logits)
++        indices = (scores + self.router_bias).topk(self.top_k, dim=-1).indices
++        indices = resolve_router_replay(indices)
++        weights = scores.gather(-1, indices)
++        weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-20)
++        return self.experts(hidden_states, indices, weights.to(hidden_states.dtype))
++
++
++class _MoEBlock(nn.Module):
++    def __init__(self, router: nn.Module, num_experts: int, hidden_dim: int) -> None:
++        super().__init__()
++        self.gate = router
++        self.experts = _SimpleExperts(num_experts, hidden_dim)
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        _, weights, indices = self.gate(hidden_states)
++        return self.experts(hidden_states, indices, weights)
++
++
++class _DecoderLayer(nn.Module):
++    def __init__(self, mlp: nn.Module, hidden_dim: int) -> None:
++        super().__init__()
++        self.proj = nn.Linear(hidden_dim, hidden_dim, bias=False)
++        self.mlp = mlp
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        return hidden_states + self.mlp(self.proj(hidden_states))
++
++
++class _ToyMoEModel(nn.Module):
++    """Strict-signature model that does NOT accept routed_experts."""
++
++    def __init__(
++        self,
++        *,
++        vocab_size: int = 32,
++        hidden_dim: int = 16,
++        num_layers: int = 3,
++        num_dense_layers: int = 0,
++        router_kind: str = "softmax",
++        num_experts: int = 8,
++        top_k: int = 2,
++        with_mtp: bool = False,
++    ) -> None:
++        super().__init__()
++        self.embed = nn.Embedding(vocab_size, hidden_dim)
++        layers = []
++        for idx in range(num_layers):
++            if idx < num_dense_layers:
++                mlp: nn.Module = nn.Linear(hidden_dim, hidden_dim, bias=False)
++            elif router_kind == "softmax":
++                mlp = _MoEBlock(_SoftmaxTopKRouter(hidden_dim, num_experts, top_k), num_experts, hidden_dim)
++            elif router_kind == "grouped_sigmoid":
++                mlp = _MoEBlock(
++                    _GroupedSigmoidRouter(hidden_dim, num_experts, top_k, num_group=2, topk_group=1),
++                    num_experts,
++                    hidden_dim,
++                )
++            elif router_kind == "bare_linear":
++                mlp = _BareLinearGateMoE(hidden_dim, num_experts, top_k)
++            else:
++                raise ValueError(router_kind)
++            layers.append(_DecoderLayer(mlp, hidden_dim))
++        self.model = nn.Module()
++        self.model.layers = nn.ModuleList(layers)
++        if with_mtp:
++            self.mtp = nn.Module()
++            self.mtp.layers = nn.ModuleList(
++                [
++                    _DecoderLayer(
++                        _MoEBlock(_SoftmaxTopKRouter(hidden_dim, num_experts, top_k), num_experts, hidden_dim),
++                        hidden_dim,
++                    )
++                ]
++            )
++        self.lm_head = nn.Linear(hidden_dim, vocab_size, bias=False)
++        self.use_checkpoint: str | None = None
++
++    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
++        hidden = self.embed(input_ids)
++        for layer in self.model.layers:
++            if self.use_checkpoint == "non_reentrant":
++                hidden = checkpoint(layer, hidden, use_reentrant=False)
++            elif self.use_checkpoint == "reentrant":
++                hidden = checkpoint(layer, hidden, use_reentrant=True)
++            else:
++                hidden = layer(hidden)
++        return self.lm_head(hidden)
++
++
++def _apply_modules_for_toy(num_dense_layers: int, num_layers: int, router_kind: str) -> list[str]:
++    suffix = "mlp" if router_kind == "bare_linear" else "mlp.gate"
++    return [f"model.layers.{{{num_dense_layers}-{num_layers - 1}}}.{suffix}"]
++
++
++# ---------------------------------------------------------------------------
++# Core replay correctness across router families
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("router_kind", ["softmax", "grouped_sigmoid", "bare_linear"])
++def test_rollout_routing_replay_honors_fallbacks_and_preserves_gradients(router_kind: str) -> None:
++    torch.manual_seed(11)
++    model = _ToyMoEModel(num_layers=4, num_dense_layers=1, router_kind=router_kind, num_experts=8, top_k=2)
++    ids = torch.randint(0, 32, (2, 5))
++
++    native_out = model(input_ids=ids).detach()
++
++    plan = RouterReplayPlanConfig(
++        mode="rollout_routing_replay",
++        apply_modules=_apply_modules_for_toy(1, 4, router_kind),
++        num_experts=8,
++        validate_routes=True,
++    )
++    controller = router_replay_modules(model, plan)
++    assert controller is not None
++    assert controller.num_moe_layers == 3
++    assert controller.total_decoder_layers == 4
++    assert getattr(model, "supports_rollout_router_replay") is True
++
++    # Omitting routed_experts runs native routing without modifying model signature.
++    torch.testing.assert_close(model(input_ids=ids), native_out, atol=0, rtol=0)
++
++    # All -1 sentinel and all-zero unrecorded rows (top_k > 1) both fall back to native routing.
++    all_minus_one = torch.full((2, 5, 4, 2), -1, dtype=torch.int16)
++    torch.testing.assert_close(model(input_ids=ids, routed_experts=all_minus_one), native_out, atol=0, rtol=0)
++
++    all_zero = torch.zeros((2, 5, 4, 2), dtype=torch.int16)
++    torch.testing.assert_close(model(input_ids=ids, routed_experts=all_zero), native_out, atol=0, rtol=0)
++
++    # Mix explicit routes, middle all-zero (multi-turn tool tokens), and trailing -1 pad.
++    mixed = torch.zeros((2, 5, 4, 2), dtype=torch.int16)
++    mixed[:, 0:2, 1] = torch.tensor([6, 7], dtype=torch.int16)
++    mixed[:, 3, 1] = torch.tensor([2, 4], dtype=torch.int16)
++    mixed[:, 4, :] = -1
++    mixed[:, :4, 2] = torch.tensor([1, 5], dtype=torch.int16)
++    mixed[:, :4, 3] = torch.tensor([0, 4], dtype=torch.int16)
++    out = model(input_ids=ids, routed_experts=mixed)
++    assert not torch.allclose(out, native_out)
++    out.sum().backward()
++
++    for layer_idx in (1, 2, 3):
++        gate = model.model.layers[layer_idx].mlp.gate
++        assert gate.weight.grad is not None
++        assert gate.weight.grad.abs().sum() > 0
++        experts = model.model.layers[layer_idx].mlp.experts
++        assert experts.weight.grad is not None
++        assert experts.weight.grad.abs().sum() > 0
++
++
++def test_explicit_apply_modules_selects_backbone_only_and_rejects_empty_or_unmatched() -> None:
++    torch.manual_seed(17)
++    model = _ToyMoEModel(num_layers=3, num_dense_layers=1, router_kind="softmax", num_experts=6, top_k=2, with_mtp=True)
++
++    with pytest.raises(ValueError, match="apply_modules must be non-empty"):
++        router_replay_modules(model, RouterReplayPlanConfig(mode="rollout_routing_replay", num_experts=6))
++
++    with pytest.raises(ValueError, match="num_experts must be a positive integer"):
++        router_replay_modules(
++            model,
++            RouterReplayPlanConfig(mode="rollout_routing_replay", apply_modules=["model.layers.{1-2}.mlp.gate"]),
++        )
++
++    with pytest.raises(RuntimeError, match="matched no modules"):
++        router_replay_modules(
++            model,
++            RouterReplayPlanConfig(
++                mode="rollout_routing_replay",
++                apply_modules=["model.layers.{*}.nonexistent"],
++                num_experts=6,
++            ),
++        )
++
++    controller = router_replay_modules(
++        model,
++        RouterReplayPlanConfig(
++            mode="rollout_routing_replay",
++            apply_modules=["model.layers.{1-2}.mlp.gate"],
++            num_experts=6,
++        ),
++    )
++    assert controller is not None
++    assert controller.num_moe_layers == 2
++    assert controller.total_decoder_layers == 3
++    assert [t.layer_idx for t in controller.targets] == [1, 2]
++    assert all("mtp" not in t.fqn for t in controller.targets)
++
++
++def test_softmax_router_gradients_match_explicit_gather_reference() -> None:
++    """Verify explicit resolve_router_replay + gather preserves exact router gradients."""
++    torch.manual_seed(23)
++    router = _SoftmaxTopKRouter(hidden_dim=8, num_experts=6, top_k=2)
++    x = torch.randn(2, 4, 8, requires_grad=True)
++    forced = torch.tensor([[[4, 1], [5, 0], [2, 3], [0, 5]], [[3, 2], [1, 4], [5, 2], [4, 0]]], dtype=torch.int64)
++
++    x_ref = x.detach().clone().requires_grad_(True)
++    w_ref = router.weight.detach().clone().requires_grad_(True)
++    probs = F.softmax(F.linear(x_ref.reshape(-1, 8), w_ref).float(), dim=-1)
++    vals_ref = probs.gather(-1, forced.reshape(-1, 2))
++    vals_ref = (vals_ref / vals_ref.sum(dim=-1, keepdim=True)).to(x_ref.dtype)
++    loss_ref = (vals_ref * torch.linspace(0.5, 1.5, vals_ref.numel()).view_as(vals_ref)).sum()
++    loss_ref.backward()
++
++    wrapper = nn.Module()
++    wrapper.gate = router
++    wrapper.experts = _SimpleExperts(6, 8)
++    wrapper.forward = _forward_to(wrapper.gate)
++    controller = router_replay_modules(
++        wrapper,
++        RouterReplayPlanConfig(mode="rollout_routing_replay", apply_modules=["gate"], num_experts=6),
++    )
++    assert controller is not None
++
++    _, vals, idx = wrapper(x, routed_experts=forced.unsqueeze(2))
++    torch.testing.assert_close(idx, forced.reshape(-1, 2))
++    torch.testing.assert_close(vals, vals_ref)
++    loss = (vals * torch.linspace(0.5, 1.5, vals.numel()).view_as(vals)).sum()
++    loss.backward()
++    torch.testing.assert_close(x.grad, x_ref.grad)
++    torch.testing.assert_close(router.weight.grad, w_ref.grad)
++
++
++def test_compact_moe_only_layer_slots_and_3d_flat_routes() -> None:
++    torch.manual_seed(31)
++    model = _ToyMoEModel(num_layers=4, num_dense_layers=2, router_kind="grouped_sigmoid", num_experts=8, top_k=2)
++    # Intentionally specify apply_modules in reverse layer order to verify moe_idx follows layer_idx ascending.
++    controller = router_replay_modules(
++        model,
++        RouterReplayPlanConfig(
++            mode="rollout_routing_replay",
++            apply_modules=["model.layers.3.mlp.gate", "model.layers.2.mlp.gate"],
++            num_experts=8,
++        ),
++    )
++    assert controller is not None
++    assert [(t.layer_idx, t.moe_idx) for t in controller.targets] == [(2, 0), (3, 1)]
++
++    ids = torch.randint(0, 32, (2, 3))
++    abs_routes = torch.full((2, 3, 4, 2), -1, dtype=torch.int32)
++    abs_routes[:, :, 2] = torch.tensor([5, 6], dtype=torch.int32)
++    abs_routes[:, :, 3] = torch.tensor([1, 7], dtype=torch.int32)
++
++    compact_routes = abs_routes[:, :, 2:, :]
++    flat_routes = compact_routes.reshape(6, 2, 2)
++
++    out_abs = model(input_ids=ids, routed_experts=abs_routes)
++    out_compact = model(input_ids=ids, routed_experts=compact_routes)
++    out_flat = model(input_ids=ids, routed_experts=flat_routes)
++    torch.testing.assert_close(out_compact, out_abs, atol=0, rtol=0)
++    torch.testing.assert_close(out_flat, out_abs, atol=0, rtol=0)
++
++
++# ---------------------------------------------------------------------------
++# Activation checkpointing / recomputation & metrics
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize("ckpt_mode", ["non_reentrant", "reentrant", "fsdp_turbo_recompute"])
++def test_survives_activation_checkpointing_with_exact_gradients_and_metrics(ckpt_mode: str) -> None:
++    torch.manual_seed(42)
++    ref_model = _ToyMoEModel(num_layers=3, num_dense_layers=1, router_kind="softmax", num_experts=6, top_k=2)
++    ckpt_model = _ToyMoEModel(num_layers=3, num_dense_layers=1, router_kind="softmax", num_experts=6, top_k=2)
++    ckpt_model.load_state_dict(ref_model.state_dict())
++
++    plan = RouterReplayPlanConfig(
++        mode="rollout_routing_replay",
++        apply_modules=_apply_modules_for_toy(1, 3, "softmax"),
++        num_experts=6,
++        collect_metrics=True,
++    )
++    router_replay_modules(ref_model, plan)
++    ckpt_ctrl = router_replay_modules(ckpt_model, plan)
++    assert ckpt_ctrl is not None
++
++    if ckpt_mode == "fsdp_turbo_recompute":
++        recompute_modules(ckpt_model, RecomputePlanConfig(apply_modules=["model.layers.{*}"]))
++    else:
++        ckpt_model.use_checkpoint = ckpt_mode
++
++    ids = torch.randint(0, 32, (2, 4))
++    routes = torch.zeros((2, 4, 3, 2), dtype=torch.int32)
++    routes[:, :3, 1] = torch.tensor([4, 5], dtype=torch.int32)
++    routes[:, :3, 2] = torch.tensor([0, 3], dtype=torch.int32)
++
++    out_ref = ref_model(input_ids=ids, routed_experts=routes)
++    out_ref.sum().backward()
++
++    out_ckpt = ckpt_model(input_ids=ids, routed_experts=routes)
++    metrics_before_bw = ckpt_ctrl.get_metrics()
++    out_ckpt.sum().backward()
++    metrics_after_bw = ckpt_ctrl.get_metrics()
++
++    torch.testing.assert_close(out_ckpt, out_ref)
++    for (n1, p1), (n2, p2) in zip(ref_model.named_parameters(), ckpt_model.named_parameters()):
++        assert n1 == n2
++        torch.testing.assert_close(p2.grad, p1.grad, msg=f"grad mismatch on {n1}")
++
++    assert metrics_before_bw == metrics_after_bw
++    assert 0.0 <= metrics_after_bw["router_replay/match_rate"] <= 1.0
++    assert (
++        pytest.approx(metrics_after_bw["router_replay/match_rate"] + metrics_after_bw["router_replay/flip_rate"]) == 1.0
++    )
++
++
++# ---------------------------------------------------------------------------
++# Fail-fast protection & explicit resolve_router_replay seam
++# ---------------------------------------------------------------------------
++
++
++def test_active_replay_fails_fast_when_router_misses_resolve_and_on_token_mismatch() -> None:
++    torch.manual_seed(5)
++
++    class _UnhookedFusedMoE(nn.Module):
++        def __init__(self) -> None:
++            super().__init__()
++            self.num_experts = 4
++            self.gate = nn.Linear(8, 4, bias=False)
++            self.experts = _SimpleExperts(4, 8)
++
++        def forward(self, x: torch.Tensor) -> torch.Tensor:
++            scores = F.softmax(self.gate(x), dim=-1)
++            indices = scores.argsort(dim=-1, descending=True)[..., :2]
++            weights = scores.gather(-1, indices)
++            return self.experts(x, indices, weights)
++
++    model = nn.Module()
++    model.layers = nn.ModuleList([_UnhookedFusedMoE()])
++    model.forward = _forward_to(model.layers[0])
++    router_replay_modules(
++        model,
++        RouterReplayPlanConfig(mode="rollout_routing_replay", apply_modules=["layers.{*}"], num_experts=4),
++    )
++
++    x = torch.randn(2, 3, 8)
++    forced = torch.zeros((2, 3, 1, 2), dtype=torch.int32)
++    with pytest.raises(RuntimeError, match=r"resolve_router_replay\(\) was not called"):
++        model(x, routed_experts=forced)
++
++    # Token count mismatch also fails fast instead of silently skipping replay.
++    toy = _ToyMoEModel(num_layers=2, num_dense_layers=1, num_experts=4, top_k=2)
++    router_replay_modules(
++        toy,
++        RouterReplayPlanConfig(mode="rollout_routing_replay", apply_modules=["model.layers.1.mlp.gate"], num_experts=4),
++    )
++    with pytest.raises(ValueError, match="token count .* does not match"):
++        toy(input_ids=torch.randint(0, 32, (2, 4)), routed_experts=torch.zeros((2, 3, 2, 2), dtype=torch.int32))
++
++
++def test_resolve_router_replay_infers_layer_idx_and_leaves_auxiliary_topk_untouched() -> None:
++    torch.manual_seed(7)
++
++    class _CustomMoE(nn.Module):
++        def __init__(self) -> None:
++            super().__init__()
++            self.num_experts = 4
++            self.gate = nn.Linear(8, 4, bias=False)
++            self.experts = _SimpleExperts(4, 8)
++            self.last_aux_idx: torch.Tensor | None = None
++            self.last_selected: torch.Tensor | None = None
++
++        def forward(self, x: torch.Tensor) -> torch.Tensor:
++            scores = F.softmax(self.gate(x), dim=-1)
++            # Auxiliary same-shape torch.topk is never implicitly intercepted.
++            _, self.last_aux_idx = torch.topk(scores, 2, dim=-1)
++            native_idx = scores.argsort(dim=-1, descending=True)[..., :2]
++            # Omitting layer_idx automatically uses the active wrapped target's static layer_idx.
++            selected = resolve_router_replay(native_idx)
++            self.last_selected = selected
++            weights = scores.gather(-1, selected)
++            return self.experts(x, selected, weights)
++
++    model = nn.Module()
++    model.layers = nn.ModuleList([_CustomMoE(), _CustomMoE()])
++    model.forward = lambda hidden_states: model.layers[1](model.layers[0](hidden_states))
++
++    x = torch.randn(2, 3, 8)
++    native = model(x)
++    native_aux0 = model.layers[0].last_aux_idx.clone()
++
++    controller = router_replay_modules(
++        model,
++        RouterReplayPlanConfig(mode="rollout_routing_replay", apply_modules=["layers.{*}"], num_experts=4),
++    )
++    assert controller is not None
++    forced = torch.tensor([[2, 3], [0, 1]], dtype=torch.int32).view(1, 1, 2, 2).expand(2, 3, 2, 2).contiguous()
++    replayed = model(x, routed_experts=forced)
++    assert not torch.allclose(replayed, native)
++    torch.testing.assert_close(model.layers[0].last_aux_idx, native_aux0)
++    torch.testing.assert_close(model.layers[0].last_selected, forced[:, :, 0, :].long())
++    torch.testing.assert_close(model.layers[1].last_selected, forced[:, :, 1, :].long())
++
++    # Explicit layer_idx + controller also works outside a wrapped module forward.
++    explicit = resolve_router_replay(torch.zeros((2, 3, 2), dtype=torch.long), layer_idx=1, controller=controller)
++    torch.testing.assert_close(explicit, forced[:, :, 1, :].long())
++
++
++def test_explicit_num_experts_and_nested_modulelist_layer_idx() -> None:
++    class _NestedMoE(nn.Module):
++        def __init__(self) -> None:
++            super().__init__()
++            # Transposed custom router weight [H, E] cannot confuse explicit num_experts.
++            self.weight = nn.Parameter(torch.randn(8, 8) * 0.1)
++
++        def forward(self, x: torch.Tensor) -> torch.Tensor:
++            probs = F.softmax(x @ self.weight, dim=-1)
++            _, native_idx = torch.topk(probs, 2, dim=-1)
++            selected = resolve_router_replay(native_idx)
++            return probs.gather(-1, selected)
++
++    outer = nn.Module()
++    stage = nn.Module()
++    # Non-standard ModuleList name ("decoder_blocks") proves zero-regex ModuleList discovery.
++    stage.decoder_blocks = nn.ModuleList([nn.Identity(), _NestedMoE()])
++    outer.stages = nn.ModuleList([stage])
++    outer.forward = _forward_to(outer.stages[0].decoder_blocks[1])
++
++    controller = router_replay_modules(
++        outer,
++        RouterReplayPlanConfig(
++            mode="rollout_routing_replay", apply_modules=["stages.0.decoder_blocks.1"], num_experts=8
++        ),
++    )
++    assert controller is not None
++    assert controller.total_decoder_layers == 2
++    assert controller.targets[0].layer_idx == 1
++    assert controller.targets[0].num_experts == 8
++
++    x = torch.randn(1, 3, 8)
++    forced = torch.zeros((1, 3, 2, 2), dtype=torch.int32)
++    forced[:, :, 1] = torch.tensor([6, 7], dtype=torch.int32)
++    out = outer(x, routed_experts=forced)
++    assert out.shape == (1, 3, 2)
++
++
++# ---------------------------------------------------------------------------
++# Validation, CP post-embed sharding, and FSDPTurboConfig validation
++# ---------------------------------------------------------------------------
++
++
++def test_validation_rejects_invalid_routes_and_configs() -> None:
++    torch.manual_seed(9)
++    model = _ToyMoEModel(num_layers=2, num_dense_layers=1, num_experts=4, top_k=2)
++    router_replay_modules(
++        model,
++        RouterReplayPlanConfig(
++            mode="rollout_routing_replay",
++            apply_modules=["model.layers.1.mlp.gate"],
++            num_experts=4,
++            validate_routes=True,
++        ),
++    )
++    ids = torch.randint(0, 32, (1, 3))
++
++    # Non-zero duplicate is rejected under validate_routes=True.
++    dup = torch.full((1, 3, 2, 2), -1, dtype=torch.int32)
++    dup[0, 0, 1] = torch.tensor([1, 1], dtype=torch.int32)
++    with pytest.raises(ValueError, match="Invalid routed_experts"):
++        model(input_ids=ids, routed_experts=dup)
++
++    oob = torch.full((1, 3, 2, 2), -1, dtype=torch.int32)
++    oob[0, 0, 1] = torch.tensor([0, 4], dtype=torch.int32)
++    with pytest.raises(ValueError, match="Invalid routed_experts"):
++        model(input_ids=ids, routed_experts=oob)
++
++    partial_sentinel = torch.full((1, 3, 2, 2), -1, dtype=torch.int32)
++    partial_sentinel[0, 0, 1] = torch.tensor([-1, 2], dtype=torch.int32)
++    with pytest.raises(ValueError, match="Invalid routed_experts"):
++        model(input_ids=ids, routed_experts=partial_sentinel)
++
++    with pytest.raises(TypeError, match="integer dtype"):
++        model(input_ids=ids, routed_experts=torch.zeros((1, 3, 2, 2), dtype=torch.float32))
++
++    with pytest.raises(ValueError, match="layer slots"):
++        model(input_ids=ids, routed_experts=torch.zeros((1, 3, 5, 2), dtype=torch.int32))
++
++    # FSDPTurboConfig validation and dict deserialization.
++    cfg = _dict_to_dataclass(
++        FSDPTurboConfig,
++        {
++            "distributed": {
++                "router_replay_plan": {
++                    "mode": "rollout_routing_replay",
++                    "apply_modules": ["model.layers.{*}.mlp.gate"],
++                    "num_experts": 64,
++                    "validate_routes": True,
++                }
++            }
++        },
++    )
++    assert cfg.distributed.router_replay_plan.mode == "rollout_routing_replay"
++    assert cfg.distributed.router_replay_plan.enabled is True
++    assert cfg.distributed.router_replay_plan.apply_modules == ["model.layers.{*}.mlp.gate"]
++    assert cfg.distributed.router_replay_plan.num_experts == 64
++    assert cfg.distributed.router_replay_plan.validate_routes is True
++
++    with pytest.raises(ValueError, match="apply_modules must be non-empty"):
++        FSDPTurboConfig(
++            distributed=DistributedConfig(
++                router_replay_plan=RouterReplayPlanConfig(mode="rollout_routing_replay", num_experts=64)
++            )
++        )
++
++    with pytest.raises(ValueError, match="num_experts must be a positive integer"):
++        FSDPTurboConfig(
++            distributed=DistributedConfig(
++                router_replay_plan=RouterReplayPlanConfig(
++                    mode="rollout_routing_replay",
++                    apply_modules=["model.layers.{*}.mlp.gate"],
++                )
++            )
++        )
++
++    with pytest.raises(ValueError, match="Unsupported distributed.router_replay_plan.mode"):
++        FSDPTurboConfig(
++            distributed=DistributedConfig(
++                router_replay_plan=RouterReplayPlanConfig(
++                    mode="R3",
++                    apply_modules=["model.layers.{*}.mlp.gate"],
++                    num_experts=64,
++                )
++            )
++        )
++
++    with pytest.raises(ValueError, match="fixed_router"):
++        FSDPTurboConfig(
++            distributed=DistributedConfig(
++                ep_plan=EPPlanConfig(fixed_router=True),
++                router_replay_plan=RouterReplayPlanConfig(
++                    mode="rollout_routing_replay",
++                    apply_modules=["model.layers.{*}.mlp.gate"],
++                    num_experts=64,
++                ),
++            )
++        )
++
++    with pytest.raises(ValueError, match="chunk_batch"):
++        FSDPTurboConfig(
++            distributed=DistributedConfig(
++                router_replay_plan=RouterReplayPlanConfig(
++                    mode="rollout_routing_replay",
++                    apply_modules=["model.layers.{*}.mlp.gate"],
++                    num_experts=64,
++                )
++            ),
++            memory=MemoryConfig(
++                chunk_batch=True,
++                chunk_batch_plan=ChunkBatchPlanConfig(chunk_mbs=1, apply_modules=["model.layers.{*}"]),
++            ),
++        )
++
++    with pytest.raises(ValueError, match="kv_allgather_native"):
++        FSDPTurboConfig(
++            distributed=DistributedConfig(
++                kv_allgather_parallel_size=2,
++                cp_plan=CPPlanConfig(kv_allgather_native=True),
++                router_replay_plan=RouterReplayPlanConfig(
++                    mode="rollout_routing_replay",
++                    apply_modules=["model.layers.{*}.mlp.gate"],
++                    num_experts=64,
++                ),
++            )
++        )
++
++
++def test_controller_handles_post_embedding_cp_slicing_contiguous_and_zigzag() -> None:
++    """When a VLM slices hidden_states after embedding, the controller slices global routes per rank."""
++    torch.manual_seed(55)
++    cp_size = 2
++
++    class _PostEmbedCPModel(nn.Module):
++        def __init__(self, cp_rank: int, zigzag: bool = False) -> None:
++            super().__init__()
++            self.cp_rank = cp_rank
++            self.zigzag = zigzag
++            self.embed = nn.Embedding(32, 8)
++            self.layers = nn.ModuleList([_DecoderLayer(_MoEBlock(_SoftmaxTopKRouter(8, 4, 2), 4, 8), 8)])
++
++        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
++            hidden = self.embed(input_ids)
++            if not self.zigzag:
++                half = hidden.shape[1] // cp_size
++                local = hidden[:, self.cp_rank * half : (self.cp_rank + 1) * half]
++            else:
++                blocks = hidden.chunk(2 * cp_size, dim=1)
++                local = torch.cat((blocks[self.cp_rank], blocks[2 * cp_size - 1 - self.cp_rank]), dim=1)
++            return self.layers[0](local)
++
++    ids = torch.randint(0, 32, (2, 8))
++    # Distinct routes across batch=2 samples ensure CP slices along seq dim (dim=1) per sample.
++    sample0 = torch.tensor(
++        [[[0, 1]], [[1, 2]], [[2, 3]], [[3, 0]], [[1, 3]], [[2, 0]], [[0, 2]], [[3, 1]]],
++        dtype=torch.int32,
++    )
++    sample1 = torch.tensor(
++        [[[3, 2]], [[2, 1]], [[1, 0]], [[0, 3]], [[3, 1]], [[0, 2]], [[2, 0]], [[1, 3]]],
++        dtype=torch.int32,
++    )
++    global_routes = torch.stack((sample0, sample1), dim=0)
++
++    plan = RouterReplayPlanConfig(
++        mode="rollout_routing_replay",
++        apply_modules=["layers.{*}.mlp.gate"],
++        num_experts=4,
++    )
++    for zigzag in (False, True):
++        m0 = _PostEmbedCPModel(cp_rank=0, zigzag=zigzag)
++        m1 = _PostEmbedCPModel(cp_rank=1, zigzag=zigzag)
++        m1.load_state_dict(m0.state_dict())
++        router_replay_modules(m0, plan, cp_rank=0, cp_size=cp_size, zigzag=zigzag)
++        router_replay_modules(m1, plan, cp_rank=1, cp_size=cp_size, zigzag=zigzag)
++
++        out0 = m0(ids, routed_experts=global_routes)
++        out1 = m1(ids, routed_experts=global_routes)
++
++        if not zigzag:
++            r0, r1 = global_routes[:, :4], global_routes[:, 4:]
++        else:
++            b = global_routes.chunk(4, dim=1)
++            r0 = torch.cat((b[0], b[3]), dim=1)
++            r1 = torch.cat((b[1], b[2]), dim=1)
++        torch.testing.assert_close(out0, m0(ids, routed_experts=r0))
++        torch.testing.assert_close(out1, m1(ids, routed_experts=r1))
++
++
++def test_multiple_forwards_before_backward_preserve_per_forward_routes_under_recompute() -> None:
++    """Multiple forwards before a combined backward must replay each forward's own frozen snapshot."""
++    torch.manual_seed(77)
++    ref_model = _ToyMoEModel(num_layers=3, num_dense_layers=1, router_kind="softmax", num_experts=6, top_k=2)
++    ckpt_model = _ToyMoEModel(num_layers=3, num_dense_layers=1, router_kind="softmax", num_experts=6, top_k=2)
++    ckpt_model.load_state_dict(ref_model.state_dict())
++
++    plan = RouterReplayPlanConfig(
++        mode="rollout_routing_replay",
++        apply_modules=_apply_modules_for_toy(1, 3, "softmax"),
++        num_experts=6,
++    )
++    router_replay_modules(ref_model, plan)
++    ckpt_ctrl = router_replay_modules(ckpt_model, plan)
++    assert ckpt_ctrl is not None
++
++    register_replay_context(ckpt_ctrl.capture_replay_context)
++    ckpt_ctrl.add_cleanup_hook(lambda: unregister_replay_context(ckpt_ctrl.capture_replay_context))
++    recompute_modules(ckpt_model, RecomputePlanConfig(apply_modules=["model.layers.{*}"]))
++
++    try:
++        ids1 = torch.randint(0, 32, (2, 4))
++        ids2 = torch.randint(0, 32, (2, 4))
++        routes1 = torch.zeros((2, 4, 3, 2), dtype=torch.int32)
++        routes1[:, :3, 1] = torch.tensor([4, 5], dtype=torch.int32)
++        routes1[:, :3, 2] = torch.tensor([0, 3], dtype=torch.int32)
++
++        routes2 = torch.zeros((2, 4, 3, 2), dtype=torch.int32)
++        routes2[:, :3, 1] = torch.tensor([1, 2], dtype=torch.int32)
++        routes2[:, :3, 2] = torch.tensor([4, 5], dtype=torch.int32)
++
++        # Case A: two distinct replayed forwards followed by controller.clear() and combined backward.
++        ref_out1 = ref_model(input_ids=ids1, routed_experts=routes1)
++        ref_out2 = ref_model(input_ids=ids2, routed_experts=routes2)
++        (ref_out1.sum() + ref_out2.sum()).backward()
++
++        routes1_buf = routes1.clone()
++        ckpt_out1 = ckpt_model(input_ids=ids1, routed_experts=routes1_buf)
++        routes1_buf.fill_(0)
++        ckpt_out2 = ckpt_model(input_ids=ids2, routed_experts=routes2)
++        ckpt_ctrl.clear()
++        (ckpt_out1.sum() + ckpt_out2.sum()).backward()
++
++        torch.testing.assert_close(ckpt_out1, ref_out1)
++        torch.testing.assert_close(ckpt_out2, ref_out2)
++        for (n1, p1), (n2, p2) in zip(ref_model.named_parameters(), ckpt_model.named_parameters()):
++            assert n1 == n2
++            torch.testing.assert_close(p2.grad, p1.grad, msg=f"grad mismatch on {n1} (two replayed forwards)")
++
++        # Case B: one replayed forward followed by a native forward (no routed_experts), then combined backward.
++        ref_model.zero_grad(set_to_none=True)
++        ckpt_model.zero_grad(set_to_none=True)
++
++        ref_rep = ref_model(input_ids=ids1, routed_experts=routes1)
++        ref_nat = ref_model(input_ids=ids2)
++        (ref_rep.sum() + ref_nat.sum()).backward()
++
++        ckpt_rep = ckpt_model(input_ids=ids1, routed_experts=routes1)
++        ckpt_nat = ckpt_model(input_ids=ids2)
++        (ckpt_rep.sum() + ckpt_nat.sum()).backward()
++
++        torch.testing.assert_close(ckpt_rep, ref_rep)
++        torch.testing.assert_close(ckpt_nat, ref_nat)
++        for (n1, p1), (n2, p2) in zip(ref_model.named_parameters(), ckpt_model.named_parameters()):
++            assert n1 == n2
++            torch.testing.assert_close(p2.grad, p1.grad, msg=f"grad mismatch on {n1} (replayed + native forward)")
++    finally:
++        ckpt_ctrl.uninstall()
++
++
++def test_reinstalling_router_replay_modules_rebinds_wrappers_and_removes_old_hooks() -> None:
++    """Calling router_replay_modules() repeatedly must cleanly replace old hooks and controller references."""
++    torch.manual_seed(88)
++    model = _ToyMoEModel(num_layers=3, num_dense_layers=1, router_kind="softmax", num_experts=6, top_k=2)
++    ids = torch.randint(0, 32, (2, 4))
++    native_out = model(input_ids=ids).detach()
++
++    plan1 = RouterReplayPlanConfig(
++        mode="rollout_routing_replay",
++        apply_modules=["model.layers.{1-2}.mlp.gate"],
++        num_experts=6,
++    )
++    ctrl1 = router_replay_modules(model, plan1)
++    assert ctrl1 is not None
++
++    plan2 = RouterReplayPlanConfig(
++        mode="rollout_routing_replay",
++        apply_modules=["model.layers.{1-2}.mlp.gate"],
++        num_experts=6,
++        collect_metrics=True,
++    )
++    ctrl2 = router_replay_modules(model, plan2)
++    assert ctrl2 is not None and ctrl2 is not ctrl1
++    assert getattr(model, "_router_replay_controller") is ctrl2
++    for layer_idx in (1, 2):
++        assert model.model.layers[layer_idx].mlp.gate.forward.controller is ctrl2
++
++    routes = torch.zeros((2, 4, 3, 2), dtype=torch.int32)
++    routes[:, :3, 1] = torch.tensor([4, 5], dtype=torch.int32)
++    routes[:, :3, 2] = torch.tensor([0, 3], dtype=torch.int32)
++    out = model(input_ids=ids, routed_experts=routes)
++    assert not torch.allclose(out, native_out)
++    assert ctrl1.resolve_count == 0
++    assert ctrl2.resolve_count == 2
++    assert "router_replay/match_rate" in ctrl2.get_metrics()
++
++    # Re-calling with disabled cleanly uninstalls hooks and restores native forwards.
++    assert router_replay_modules(model, RouterReplayPlanConfig(mode="disabled")) is None
++    assert not hasattr(model, "_router_replay_controller")
++    torch.testing.assert_close(model(input_ids=ids), native_out, atol=0, rtol=0)
++
++
++def test_multi_controller_method_level_recompute_isolation() -> None:
++    """Two controllers entering module=None replay contexts must stay isolated."""
++    torch.manual_seed(91)
++    m_a = _ToyMoEModel(num_layers=2, num_dense_layers=0, router_kind="softmax", num_experts=4, top_k=2)
++    m_b = _ToyMoEModel(num_layers=2, num_dense_layers=0, router_kind="softmax", num_experts=4, top_k=2)
++    plan = RouterReplayPlanConfig(
++        mode="rollout_routing_replay",
++        apply_modules=["model.layers.{*}.mlp.gate"],
++        num_experts=4,
++    )
++    ctrl_a = router_replay_modules(m_a, plan)
++    ctrl_b = router_replay_modules(m_b, plan)
++    assert ctrl_a is not None and ctrl_b is not None
++
++    routes_a = torch.tensor([[2, 3], [0, 3]], dtype=torch.int32).view(1, 1, 2, 2).expand(1, 4, 2, 2).contiguous()
++    routes_b = torch.tensor([[0, 1], [1, 2]], dtype=torch.int32).view(1, 1, 2, 2).expand(1, 4, 2, 2).contiguous()
++    ctrl_a.set_routed_experts(routes_a)
++    ctrl_b.set_routed_experts(routes_b)
++
++    # Simulate method-level recompute passing module=None to both controllers sequentially.
++    ctx_a = ctrl_a.capture_replay_context(None)
++    ctx_b = ctrl_b.capture_replay_context(None)
++    ctrl_a.clear()
++    ctrl_b.clear()
++
++    with ctx_a, ctx_b:
++        assert ctrl_a.is_active is True
++        assert ctrl_b.is_active is True
++        native = torch.zeros((4, 2), dtype=torch.long)
++        res_a = ctrl_a.resolve_by_layer_index(native, 0)
++        res_b = ctrl_b.resolve_by_layer_index(native, 0)
++        torch.testing.assert_close(res_a, routes_a[0, :, 0, :].long())
++        torch.testing.assert_close(res_b, routes_b[0, :, 0, :].long())
++
++    with pytest.raises(ValueError, match="non-negative"):
++        with ctx_a:
++            ctrl_a.resolve_by_layer_index(torch.zeros((4, 2), dtype=torch.long), -1)
++    with pytest.raises(ValueError, match="out of range"):
++        with ctx_a:
++            ctrl_a.resolve_by_layer_index(torch.zeros((4, 2), dtype=torch.long), 5)
++
++
++def test_3d_flat_routes_with_batch_gt_1_and_post_embed_cp_is_rejected() -> None:
++    torch.manual_seed(99)
++    # Softmax router flattens hidden_states to 2D [tokens, hidden] before topk.
++    model = _ToyMoEModel(num_layers=1, num_dense_layers=0, router_kind="softmax", num_experts=4, top_k=2)
++    router_replay_modules(
++        model,
++        RouterReplayPlanConfig(
++            mode="rollout_routing_replay", apply_modules=["model.layers.{*}.mlp.gate"], num_experts=4
++        ),
++        cp_rank=0,
++        cp_size=2,
++    )
++    # Simulate a local [B=2, S_local=2] input while global 3D routes have 2*4=8 flattened tokens.
++    ids_local = torch.randint(0, 32, (2, 2))
++    flat_global_routes = torch.zeros((8, 1, 2), dtype=torch.int32)
++    with pytest.raises(ValueError, match="requires 4D routed_experts"):
++        model(input_ids=ids_local, routed_experts=flat_global_routes)
++
++
++def test_fsdp_turbo_close_and_weakref_recompute_registration() -> None:
++    """FSDPTurbo.apply_router_replay_modules must not leak via recompute registry, and close() uninstalls cleanly."""
++    from types import SimpleNamespace
++
++    from fsdp_turbo.fsdp_turbo import FSDPTurbo
++    from fsdp_turbo.memory.recompute import recompute as recompute_mod
++
++    before_count = len(recompute_mod._replay_context_fns)
++
++    class _StubFSDPTurbo(FSDPTurbo):
++        def __init__(self, model: nn.Module, config: FSDPTurboConfig) -> None:
++            super(FSDPTurbo, self).__init__()
++            self.model = model
++            self.config = config
++            self.parallel_state = SimpleNamespace(get_cp_group_size=lambda: 1, get_cp_rank=lambda: 0)
++            self.router_replay_controller = None
++
++    def _build_stub_turbo():
++        model = _ToyMoEModel(num_layers=2, num_dense_layers=0, router_kind="softmax", num_experts=4, top_k=2)
++        config = FSDPTurboConfig(
++            distributed=DistributedConfig(
++                router_replay_plan=RouterReplayPlanConfig(
++                    mode="rollout_routing_replay",
++                    apply_modules=["model.layers.{*}.mlp.gate"],
++                    num_experts=4,
++                )
++            )
++        )
++        turbo = _StubFSDPTurbo(model, config)
++        turbo.apply_router_replay_modules()
++        return turbo
++
++    # Case 1: explicit close() uninstalls hooks and removes registry entry.
++    turbo = _build_stub_turbo()
++    assert len(recompute_mod._replay_context_fns) == before_count + 1
++    assert turbo.router_replay_controller is not None
++    turbo.close()
++    assert turbo.router_replay_controller is None
++    assert not hasattr(turbo.model, "_router_replay_controller")
++    assert len(recompute_mod._replay_context_fns) == before_count
++
++    # Case 2: dropping model + turbo without close() allows controller GC and cleans up registry via weakref.
++    turbo2 = _build_stub_turbo()
++    ctrl_ref = weakref.ref(turbo2.router_replay_controller)
++    assert len(recompute_mod._replay_context_fns) == before_count + 1
++    del turbo2
++    gc.collect()
++    assert ctrl_ref() is None
++    assert len(recompute_mod._replay_context_fns) == before_count
++
++
++def test_find_layer_slot_handles_nested_router_module_list_and_explicit_layer_idx():
++    from fsdp_turbo.distributed.router_replay.router_replay import _find_layer_slot, _resolve_router_targets
++
++    class _LayerWithRouterList(nn.Module):
++        def __init__(self, explicit_idx=None):
++            super().__init__()
++            if explicit_idx is not None:
++                self.layer_idx = explicit_idx
++            self.mlp = nn.Module()
++            self.mlp.routers = nn.ModuleList([nn.Linear(4, 4), nn.Linear(4, 4)])
++
++    # Case 1: layers[3] has explicit layer_idx=3 while routers[0] has none -> skips routers[0], resolves to 3.
++    model_explicit = nn.Module()
++    model_explicit.layers = nn.ModuleList([_LayerWithRouterList(explicit_idx=i) for i in range(5)])
++    assert _find_layer_slot(model_explicit, "layers.3.mlp.routers.0") == (3, 5)
++
++    # Case 2: Neither layers[i] nor routers[0] has layer_idx across multiple layers ->
++    # _resolve_targets detects collision on routers.0 and steps outward to layers.{*}.
++    model_plain = nn.Module()
++    model_plain.layers = nn.ModuleList([_LayerWithRouterList() for _ in range(5)])
++    targets, total_layers = _resolve_router_targets(model_plain, ["layers.{*}.mlp.routers.0"], num_experts=4)
++    assert [t.layer_idx for t, _ in targets] == [0, 1, 2, 3, 4]
++    assert total_layers == 5
++
++    # Case 3: Multi-stage container where inner layers[2] declares explicit layer_idx=10.
++    stage = nn.Module()
++    stage.layers = nn.ModuleList([_LayerWithRouterList(explicit_idx=8 + i) for i in range(4)])
++    model_staged = nn.Module()
++    model_staged.stages = nn.ModuleList([stage])
++    assert _find_layer_slot(model_staged, "stages.0.layers.2.mlp.routers.0") == (10, 4)
+diff --git a/tests/unit_tests/models/test_deepseek_v4_router_replay.py b/tests/unit_tests/models/test_deepseek_v4_router_replay.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..143ea109826b595912ac5a3247ba18377e88fd44
+--- /dev/null
++++ b/tests/unit_tests/models/test_deepseek_v4_router_replay.py
+@@ -0,0 +1,67 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Exercise V4 replayed expert selection and router gradients on CPU."""
++
++import pytest
++import torch
++from torch import nn
++from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
++
++from fsdp_turbo.distributed import router_replay
++from fsdp_turbo.models.deepseek.deepseek_v4.modeling import DeepseekV4SparseMoeBlock
++
++
++class WeightedExperts(nn.Module):
++    def forward(self, inputs, indices, weights):
++        return inputs * ((indices + 1) * weights).sum(-1, keepdim=True)
++
++
++class ZeroShared(nn.Module):
++    def forward(self, inputs):
++        return torch.zeros_like(inputs)
++
++
++@pytest.mark.parametrize("hash_router", [False, True])
++@pytest.mark.parametrize("replay", [False, True])
++def test_replayed_routes_preserve_gate_gradients(hash_router, replay, monkeypatch):
++    config = DeepseekV4Config(
++        hidden_size=4, intermediate_size=4, moe_intermediate_size=4,
++        n_routed_experts=4, num_experts_per_tok=2, vocab_size=8,
++        num_hidden_layers=1, mlp_layer_types=["hash_moe" if hash_router else "moe"],
++    )
++    block = DeepseekV4SparseMoeBlock(config, 0)
++    block.experts = WeightedExperts()
++    block.shared_experts = ZeroShared()
++    with torch.no_grad():
++        block.gate.weight.copy_(torch.arange(16).reshape(4, 4) / 20)
++        if hash_router:
++            block.gate.tid2eid.copy_(torch.tensor([[0, 1]]).expand(8, 2))
++    inputs = torch.full((1, 2, 4), 0.1, requires_grad=True)
++    token_ids = torch.tensor([[1, 2]])
++    forced = torch.tensor([[1, 3], [0, 2]])
++    monkeypatch.setattr(router_replay, "resolve_router_replay", lambda indices: forced if replay else indices)
++    output = block(inputs, token_ids)
++    logits, native_weights, native_indices = block.gate(inputs, token_ids) if hash_router else block.gate(inputs)
++    indices = forced if replay else native_indices
++    if replay:
++        selected = block.gate.score_fn(logits).gather(1, indices)
++        weights = selected / selected.sum(-1, keepdim=True) * block.gate.routed_scaling_factor
++    else:
++        weights = native_weights
++    expected = (inputs.flatten(0, 1) * ((indices + 1) * weights).sum(-1, keepdim=True)).reshape_as(inputs)
++    torch.testing.assert_close(output, expected)
++    actual_grad = torch.autograd.grad(output.sum(), block.gate.weight, retain_graph=True)[0]
++    expected_grad = torch.autograd.grad(expected.sum(), block.gate.weight)[0]
++    torch.testing.assert_close(actual_grad, expected_grad)
++    assert actual_grad.abs().sum() > 0
+
+base-commit: f1b43b6063c0fecd05946d06cd9a95af8559a1f1
+
+From 6bdeac0720b79b4a94b9e33e0b6daa1236fc8c91 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 19 Dec 2026 02:45:40 +0000
+Subject: [PATCH 2/2] feat(deepseek-v4): batch packed TND attention with native
+ KV CP and R3
+
+Port f508620 and the local TND optimizations. Reuse per-forward query and KV boundaries, batch compression and indexing, and report the first single and multi-document AscendC dispatches.
+---
+ docs/zh/features/context_parallel.md          |   6 +
+ .../deepseek/deepseek_v4/context_parallel.py  |  64 ++++-
+ .../models/deepseek/deepseek_v4/modeling.py   | 221 ++++++++++++++----
+ .../lightning_indexer_v2.py                   |  26 ++-
+ .../lightning_indexer_v2_ascendc.py           |  30 ++-
+ .../lightning_indexer_v2_eager.py             |  24 ++
+ .../ops/sparse_flash_mla/sparse_flash_mla.py  |  18 +-
+ .../sparse_flash_mla_ascendc.py               | 120 +++++-----
+ .../sparse_flash_mla_eager.py                 |  63 +++--
+ fsdp_turbo/utils/model.py                     |  49 ++++
+ .../ops/test_sparse_flash_mla_strides.py      | 137 +++++++++++
+ tests/unit_tests/test_deepseek_v4_smla_cp.py  | 109 +++++++--
+ 12 files changed, 715 insertions(+), 152 deletions(-)
+
+diff --git a/docs/zh/features/context_parallel.md b/docs/zh/features/context_parallel.md
+index 723ea22af7051597caf674a1b39cf7ebb4057f56..da8f2fd973df655be8b447c1722c936b7d8761dc 100644
+--- a/docs/zh/features/context_parallel.md
++++ b/docs/zh/features/context_parallel.md
+@@ -142,6 +142,12 @@ DeepSeek-V4.1的KV AllGather CP将序列切成连续等长分片，Q保持本地
+ 2. rank 0没有左邻居，其halo用Engram pad token填充——与`NgramHashState`在n-gram回看越过序列起点时的替换值完全一致。
+ 3. 各rank在`[halo | 本地分片]`上计算哈希，再切回本地行。
+ 
++## DeepSeek-V4的TND序列边界
++
++使用KV AllGather CP和全局`cu_seqlens`时，模型每次前向只准备一次本地Q和原始KV的序列边界。各层共享设备上的INT32边界，按压缩倍率复用压缩KV边界、余数、窗口索引和文档内位置。跨分片的首个文档保留完整KV前缀，各文档独立丢弃不足一个压缩窗口的尾部。CSA的重叠窗口在文档开头重置，RoPE位置也从零开始。
++
++HCA、CSA和Indexer分别对整个微批做投影和池化。`ops.lightning_indexer_v2=ascendc`时，Indexer以TND布局一次处理本卡所有文档，返回文档内INT32索引，无效位置填`-1`。所有文档均不足一个压缩窗口时跳过原生选键。SparseFlashMla前反向复用同一组边界。直接调用算子且未提供共享元数据时，仍会校验传入的边界，设备上的边界需要读回主机。
++
+ ## Ulysses × KV-AllGather组合
+ 
+ 原生实现KV-AllGather的模型可与Ulysses组合。三种模式共用一套配置：
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v4/context_parallel.py b/fsdp_turbo/models/deepseek/deepseek_v4/context_parallel.py
+index 2b76a32e59a2180f7e3d92bb5221a08e700ba780..8c7165130898e41eae4d5b581a746b07c9546868 100644
+--- a/fsdp_turbo/models/deepseek/deepseek_v4/context_parallel.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v4/context_parallel.py
+@@ -17,11 +17,14 @@ from __future__ import annotations
+ 
+ from collections.abc import Callable, Iterator
+ from dataclasses import dataclass
++from itertools import pairwise
+ 
+ import torch
+ import torch.distributed as dist
+-from torch.distributed._functional_collectives import all_gather_tensor_autograd
+ import torch.nn.functional as F
++from torch.distributed._functional_collectives import all_gather_tensor_autograd
++
++from fsdp_turbo.utils.model import TNDMetadata
+ 
+ 
+ def build_raw_attention_mask(
+@@ -70,13 +73,13 @@ def deepseek_v4_cp_attention_forward(
+     kwargs: dict[str, object],
+ ) -> tuple[torch.Tensor, torch.Tensor | None]:
+     """Compute DeepSeek-V4 attention using CP-prepared global compressor inputs."""
+-    from .modeling import apply_rotary_pos_emb
+-
+     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+     from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+         eager_attention_forward,
+     )
+ 
++    from .modeling import apply_rotary_pos_emb
++
+     input_shape = hidden_states.shape[:-1]
+     hidden_shape = (*input_shape, -1, module.head_dim)
+     cos, sin = position_embeddings[module.rope_layer_type]
+@@ -176,7 +179,10 @@ def deepseek_v4_cp_attention_forward(
+ 
+ def expose_deepseek_v4_context_parallel_capability(model: torch.nn.Module) -> None:
+     """Expose the model-native CP capability on stock HF DeepSeek-V4 backbones."""
+-    from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4Attention, DeepseekV4Model
++    from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
++        DeepseekV4Attention,
++        DeepseekV4Model,
++    )
+ 
+     for module in model.modules():
+         if not isinstance(module, DeepseekV4Model):
+@@ -191,7 +197,7 @@ def expose_deepseek_v4_context_parallel_capability(model: torch.nn.Module) -> No
+ 
+ @dataclass
+ class AttentionPreprocess:
+-    """One document's local queries and the KV prefix ending at its last query."""
++    """Local queries and their document-aligned KV prefixes."""
+ 
+     hidden_states: torch.Tensor
+     q_residual: torch.Tensor
+@@ -213,16 +219,32 @@ def prepare_context_parallel_positions(
+     position_ids: torch.Tensor | None,
+     attention_mask: torch.Tensor | None,
+     group: dist.ProcessGroup,
++    cu_seqlens: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, list[list[tuple[int, int]]]]:
+     """Prepare local RoPE positions and global document bounds before the backbone.
+ 
+     Shards must be equal length and contiguous in group-rank order. Padding is
+-    unsupported; position resets delimit independent packed documents.
++    unsupported; global cu_seqlens or position resets delimit packed documents.
+     """
+     if attention_mask is not None:
+         raise ValueError("SMLA CP expects unpadded inputs or packed position_ids, not an attention mask.")
+     batch, length = source.shape[:2]
+     rank, world_size = dist.get_rank(group), dist.get_world_size(group)
++    if cu_seqlens is not None:
++        bounds = cu_seqlens.tolist()
++        if (
++            batch != 1
++            or cu_seqlens.ndim != 1
++            or cu_seqlens.dtype not in (torch.int32, torch.int64)
++            or len(bounds) < 2
++            or bounds[0] != 0
++            or bounds[-1] != world_size * length
++            or any(end <= start for start, end in pairwise(bounds))
++        ):
++            raise ValueError("CP cu_seqlens must delimit the global packed input [1, world_size * local_length].")
++        documents = list(pairwise(bounds))
++        positions = torch.cat([torch.arange(end - start, device=source.device) for start, end in documents])
++        return positions[None, rank * length : (rank + 1) * length], [documents]
+     if position_ids is None:
+         positions = torch.arange(rank * length, (rank + 1) * length, device=source.device)[None].expand(batch, -1)
+         return positions, [[(0, world_size * length)] for _ in range(batch)]
+@@ -246,6 +268,16 @@ def prepare_context_parallel_positions(
+     return position_ids, documents
+ 
+ 
++def packed_cp_metadata(
++    documents: list[tuple[int, int]], offset: int, length: int, device: torch.device
++) -> TNDMetadata:
++    """Retain the first intersecting document's prefix and clip the last at the shard end."""
++    stop = offset + length
++    spans = [(start, min(end, stop)) for start, end in documents if start < stop and end > offset]
++    first = spans[0][0]
++    return TNDMetadata([0] + [end - offset for _, end in spans], [0] + [end - first for _, end in spans], device)
++
++
+ @dataclass
+ class ContextParallelPreprocess:
+     """Prepare CP data without performing projections, compression or attention."""
+@@ -273,6 +305,23 @@ class ContextParallelPreprocess:
+         offset = dist.get_rank(group) * hidden_states.size(1)
+         return cls(group, documents, hidden_states, position_ids, full_hidden, offset)
+ 
++    def pack(
++        self, query: torch.Tensor, key_value: torch.Tensor, q_residual: torch.Tensor, metadata: TNDMetadata
++    ) -> AttentionPreprocess:
++        """Keep all local queries and the contiguous span of their document prefixes."""
++        stop = self.offset + metadata.total_q
++        first = stop - metadata.total_kv
++        full_kv = _gather(key_value, self.group, 2)
++        packed = AttentionPreprocess(
++            self.hidden_states,
++            q_residual,
++            self.position_ids,
++            query,
++            full_kv[:, :, first:stop],
++            kv_hidden_states=None if self.full_hidden_states is None else self.full_hidden_states[:, first:stop],
++        )
++        return packed
++
+     def split(
+         self, query: torch.Tensor, key_value: torch.Tensor, q_residual: torch.Tensor
+     ) -> Iterator[AttentionPreprocess]:
+@@ -299,7 +348,8 @@ class ContextParallelPreprocess:
+ 
+     def restore(self, outputs: list[torch.Tensor]) -> torch.Tensor:
+         """Restore local batch order and retain collective backward on empty compression windows."""
+-        output = torch.cat(outputs, dim=1).reshape(*self.hidden_states.shape[:2], *outputs[0].shape[2:])
++        output = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
++        output = output.reshape(*self.hidden_states.shape[:2], *output.shape[2:])
+         if self.full_hidden_states is not None:
+             output = output + self.full_hidden_states.reshape(-1)[0] * 0
+         return output
+diff --git a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
+index 377cea4a8f2f50913bbfab71fe38816860f5af37..fd5699cd8188f6112a9522971a425f7471f8fef0 100755
+--- a/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
++++ b/fsdp_turbo/models/deepseek/deepseek_v4/modeling.py
+@@ -32,42 +32,73 @@ from __future__ import annotations
+ import re
+ from collections.abc import Callable
+ from dataclasses import dataclass
++from itertools import pairwise
+ 
+ import torch
+ from torch import nn
+ from torch.distributed._functional_collectives import all_to_all_single_autograd
+ from torch.distributed.tensor import DTensor
+-from transformers.masking_utils import create_sliding_window_causal_mask
+-from transformers.utils import can_return_tuple
+-from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+-from transformers.modeling_outputs import MoeCausalLMOutputWithPast, MoeModelOutputWithPast
+ from transformers.cache_utils import DynamicCache
+ from transformers.conversion_mapping import (
+     get_checkpoint_conversion_mapping,
+     register_checkpoint_conversion_mapping,
+ )
+-from transformers.utils.generic import merge_with_config_defaults
+-from transformers.utils.output_capturing import capture_outputs
+-
++from transformers.masking_utils import create_sliding_window_causal_mask
++from transformers.modeling_outputs import (
++    MoeCausalLMOutputWithPast,
++    MoeModelOutputWithPast,
++)
++from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+ from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
+ from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     DeepseekV4Attention as HFDeepseekV4Attention,
+-    DeepseekV4Indexer as HFDeepseekV4Indexer,
+-    DeepseekV4RMSNorm as HFDeepseekV4RMSNorm,
+-    DeepseekV4UnweightedRMSNorm as HFDeepseekV4UnweightedRMSNorm,
+-    load_balancing_loss_func,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     DeepseekV4CSACompressor as HFDeepseekV4CSACompressor,
+-    DeepseekV4HCACompressor as HFDeepseekV4HCACompressor,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     DeepseekV4DecoderLayer as HFDeepseekV4DecoderLayer,
+-    DeepseekV4HyperConnection as HFDeepseekV4HyperConnection,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     DeepseekV4Experts as HFDeepseekV4Experts,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     DeepseekV4ForCausalLM as HFDeepseekV4ForCausalLM,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
++    DeepseekV4HCACompressor as HFDeepseekV4HCACompressor,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
++    DeepseekV4HyperConnection as HFDeepseekV4HyperConnection,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
++    DeepseekV4Indexer as HFDeepseekV4Indexer,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     DeepseekV4MLP as HFDeepseekV4MLP,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     DeepseekV4Model as HFDeepseekV4Model,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
++    DeepseekV4RMSNorm as HFDeepseekV4RMSNorm,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     DeepseekV4SparseMoeBlock as HFDeepseekV4SparseMoeBlock,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
++    DeepseekV4UnweightedRMSNorm as HFDeepseekV4UnweightedRMSNorm,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     apply_rotary_pos_emb as _stock_apply_rotary_pos_emb,
++)
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
+     eager_attention_forward,
++    load_balancing_loss_func,
+ )
++from transformers.utils import can_return_tuple
++from transformers.utils.generic import merge_with_config_defaults
++from transformers.utils.output_capturing import capture_outputs
+ 
+ from fsdp_turbo.distributed.expert_parallel.dispatcher import (
+     alltoall_combine,
+@@ -78,23 +109,41 @@ from fsdp_turbo.distributed.expert_parallel.utils import (
+     fixed_router_for_debug,
+     normalize_expert_args,
+ )
+-from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss, chunk_loss as compute_chunk_loss
++from fsdp_turbo.memory.chunk_loss.chunk_loss import calculate_lm_loss
++from fsdp_turbo.memory.chunk_loss.chunk_loss import chunk_loss as compute_chunk_loss
+ from fsdp_turbo.models.utils import register_model
+ from fsdp_turbo.ops.clipped_swiglu import clipped_swiglu
+-from fsdp_turbo.ops.rope import partial_rope, rope
+-from fsdp_turbo.ops.moe import grouped_matmul
+-from fsdp_turbo.ops.mhc import mhc_post, mhc_pre_sinkhorn
++from fsdp_turbo.ops.indexer_kl_metric import indexer_kl_metric
+ from fsdp_turbo.ops.lightning_indexer_v2 import lightning_indexer_v2
++from fsdp_turbo.ops.mhc import mhc_post, mhc_pre_sinkhorn
++from fsdp_turbo.ops.moe import grouped_matmul
+ from fsdp_turbo.ops.rms_norm import rms_norm
+-from fsdp_turbo.ops.indexer_kl_metric import indexer_kl_metric
+-from fsdp_turbo.ops.sparse_flash_mla import sparse_flash_mla, sparse_flash_mla_backward
+-from fsdp_turbo.ops.sparse_lightning_indexer_kl_loss_grad import sparse_lightning_indexer_kl_loss_grad
+-from .indexer_loss import compute_dsa_indexer_loss, attach_indexer_loss, collect_indexer_losses, IndexerLossAutoScaler
+-from .mtp import MTPLossAutoScaler, MultiTokenPredictionBlock, MTPCausalLMOutputWithPast
+-from fsdp_turbo.ops.sparse_flash_mla import indexed_sparse_attention
++from fsdp_turbo.ops.rope import partial_rope, rope
++from fsdp_turbo.ops.sparse_flash_mla import (
++    indexed_sparse_attention,
++    sparse_flash_mla,
++    sparse_flash_mla_backward,
++)
++from fsdp_turbo.ops.sparse_lightning_indexer_kl_loss_grad import (
++    sparse_lightning_indexer_kl_loss_grad,
++)
+ from fsdp_turbo.utils.env import sparse_flash_mla_validation_enabled
+-from .context_parallel import deepseek_v4_cp_attention_forward
+-from .context_parallel import AttentionPreprocess, ContextParallelPreprocess, prepare_context_parallel_positions
++from fsdp_turbo.utils.model import TNDMetadata
++
++from .context_parallel import (
++    AttentionPreprocess,
++    ContextParallelPreprocess,
++    deepseek_v4_cp_attention_forward,
++    packed_cp_metadata,
++    prepare_context_parallel_positions,
++)
++from .indexer_loss import (
++    IndexerLossAutoScaler,
++    attach_indexer_loss,
++    collect_indexer_losses,
++    compute_dsa_indexer_loss,
++)
++from .mtp import MTPCausalLMOutputWithPast, MTPLossAutoScaler, MultiTokenPredictionBlock
+ 
+ 
+ def apply_rotary_pos_emb(
+@@ -313,11 +362,15 @@ def _compress_training_key_value(
+     hidden_states: torch.Tensor,
+     *,
+     overlap: bool,
++    tnd: TNDMetadata | None = None,
+ ) -> torch.Tensor:
+     """Stock no-cache pooling and RoPE, without allocating a compressed attention mask."""
+     batch_size, sequence_length, _ = hidden_states.shape
+     ratio = compressor.compress_rate
+-    compressed_length = sequence_length // ratio
++    packed = tnd.compressed(ratio) if tnd is not None else None
++    if packed is not None:
++        hidden_states = hidden_states.index_select(1, packed.tokens)
++    compressed_length = packed.total if packed is not None else sequence_length // ratio
+     usable = compressed_length * ratio
+     key_value = compressor.kv_proj(hidden_states)[:, :usable]
+     gate = compressor.gate_proj(hidden_states)[:, :usable]
+@@ -334,11 +387,18 @@ def _compress_training_key_value(
+         overlap_gate[:, :, ratio:] = gate[..., compressor.head_dim :]
+         overlap_key_value[:, 1:, :ratio] = key_value[:, :-1, :, : compressor.head_dim]
+         overlap_gate[:, 1:, :ratio] = gate[:, :-1, :, : compressor.head_dim]
++        if packed is not None:
++            overlap_key_value[:, :, :ratio].masked_fill_(packed.first, 0)
++            overlap_gate[:, :, :ratio].masked_fill_(packed.first, float("-inf"))
+         key_value, gate = overlap_key_value, overlap_gate
+     compressed = compressor.kv_norm(
+         (key_value * gate.softmax(dim=2, dtype=torch.float32).to(key_value.dtype)).sum(dim=2)
+     )
+-    positions = (torch.arange(compressed_length, device=compressed.device) * ratio).unsqueeze(0)
++    positions = (
++        packed.positions
++        if packed is not None
++        else (torch.arange(compressed_length, device=compressed.device) * ratio).unsqueeze(0)
++    )
+     cos, sin = compressor.rotary_emb(compressed, position_ids=positions, layer_type=compressor.rope_layer_type)
+     return apply_rotary_pos_emb(compressed.unsqueeze(1), cos, sin)
+ 
+@@ -395,6 +455,7 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+         layer_idx: int,
+         *,
+         kv_hidden_states: torch.Tensor | None = None,
++        tnd: TNDMetadata | None = None,
+         return_scores: bool = False,
+         return_indexer_inputs: bool = False,
+     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+@@ -410,15 +471,28 @@ class DeepseekV4Indexer(HFDeepseekV4Indexer):
+         # LLM trains the indexer without sending its auxiliary gradient into the backbone.
+         hidden_states, q_residual = hidden_states.detach(), q_residual.detach()
+         prefix = hidden_states if kv_hidden_states is None else kv_hidden_states.detach()
+-        compressed = _compress_training_key_value(self, prefix, overlap=True)[:, 0]
++        compressed = _compress_training_key_value(self, prefix, overlap=True, tnd=tnd)[:, 0]
+         batch, length = hidden_states.shape[:2]
+         query = self.q_b_proj(q_residual).view(batch, length, self.num_heads, self.head_dim).transpose(1, 2)
+         cos, sin = self.rotary_emb(hidden_states, position_ids=position_ids, layer_type=self.rope_layer_type)
+         query = apply_rotary_pos_emb(query, cos, sin).transpose(1, 2)
+         topk = min(self.index_topk, compressed.shape[1])
+-        if fused or return_indexer_inputs:
++        if fused or return_indexer_inputs or tnd is not None:
+             weights = self.scorer.weights_proj(hidden_states).float()
+             weights = weights * self.scorer.weights_scaling * self.scorer.softmax_scale
++        if tnd is not None:
++            width = min(self.index_topk, tnd.compressed(self.compress_rate).maximum)
++            indices = lightning_indexer_v2(
++                query[0],
++                compressed[0],
++                weights[0],
++                topk=width,
++                compress_ratio=self.compress_rate,
++                layout="TND",
++                tnd=tnd,
++                score_dtype=torch.bfloat16 if fused else None,
++            )
++            return indices.unsqueeze(0)
+         if fused and topk:
+             # Selection remains detached; fused attention backward supplies KL gradients.
+             with torch.no_grad():
+@@ -483,6 +557,7 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
+         layer_idx: int,
+         *,
+         kv_hidden_states: torch.Tensor | None = None,
++        tnd: TNDMetadata | None = None,
+         return_indices: bool = False,
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         """Return stock KV/mask or sparse KV/None, compressing kv_hidden_states when supplied by CP."""
+@@ -491,7 +566,7 @@ class DeepseekV4HCACompressor(HFDeepseekV4HCACompressor):
+         if past_key_values is not None:
+             raise ValueError("Sparse compressor indices require full-sequence training without KV cache.")
+         prefix = hidden_states if kv_hidden_states is None else kv_hidden_states
+-        return _compress_training_key_value(self, prefix, overlap=False), None
++        return _compress_training_key_value(self, prefix, overlap=False, tnd=tnd), None
+ 
+ 
+ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
+@@ -512,6 +587,7 @@ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
+         layer_idx: int,
+         *,
+         kv_hidden_states: torch.Tensor | None = None,
++        tnd: TNDMetadata | None = None,
+         return_indices: bool = False,
+         return_scores: bool = False,
+         return_indexer_inputs: bool = False,
+@@ -529,13 +605,13 @@ class DeepseekV4CSACompressor(HFDeepseekV4CSACompressor):
+         if past_key_values is not None:
+             raise ValueError("Sparse compressor indices require full-sequence training without KV cache.")
+         prefix = hidden_states if kv_hidden_states is None else kv_hidden_states
+-        compressed = _compress_training_key_value(self, prefix, overlap=True)
++        compressed = _compress_training_key_value(self, prefix, overlap=True, tnd=tnd)
+         if kv_hidden_states is not None:
+             with torch.no_grad():
+                 indices = self.indexer(
+-                    hidden_states, q_residual, position_ids, None, layer_idx, kv_hidden_states=prefix
++                    hidden_states, q_residual, position_ids, None, layer_idx, kv_hidden_states=prefix, tnd=tnd
+                 )
+-            return compressed, indices.to(torch.int32)
++            return compressed, indices if tnd is not None else indices.to(torch.int32)
+         if return_scores or return_indexer_inputs:
+             indices, scores = self.indexer(
+                 hidden_states,
+@@ -574,6 +650,9 @@ def _deepseek_v4_sparse_attention(
+     indexer_loss_context: AttentionIndexerLoss | None = None,
+     cu_seqlens: torch.Tensor | None = None,
+     sliding_window_indices: torch.Tensor | None = None,
++    cu_seqlens_ori_kv: torch.Tensor | None = None,
++    cu_seqlens_cmp_kv: torch.Tensor | None = None,
++    tnd: TNDMetadata | None = None,
+ ) -> tuple[torch.Tensor, None]:
+     """Pass separate raw/compressed KV and indexer output to SparseFlashMla."""
+     if dropout:
+@@ -654,6 +733,14 @@ def _deepseek_v4_sparse_attention(
+         if compressed_topk_indices is not None:
+             compressed_topk_indices = compressed_topk_indices[0]
+         extra.update(layout="TND", cu_seqlens=cu_seqlens)
++    if cu_seqlens is not None and query_positions is not None:
++        query, key_value, windows = query[0], key_value[0], windows[0]
++        extra.update(layout="TND", cu_seqlens=cu_seqlens, cu_seqlens_ori_kv=cu_seqlens_ori_kv, tnd=tnd)
++        if compressed_key_value is not None:
++            compressed_key_value = compressed_key_value[0]
++            extra["cu_seqlens_cmp_kv"] = cu_seqlens_cmp_kv
++        if compressed_topk_indices is not None:
++            compressed_topk_indices = compressed_topk_indices[0]
+     output = attention_op(
+         query,
+         key_value,
+@@ -692,6 +779,7 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
+         attention_mask: torch.Tensor | None = None,
+         past_key_values: object | None = None,
+         cp_documents: list[list[tuple[int, int]]] | None = None,
++        cp_tnd: TNDMetadata | None = None,
+         cu_seqlens: torch.Tensor | None = None,
+         *,
+         share_query_rope_coefficients: bool = False,
+@@ -762,11 +850,20 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
+         key_value = apply_rotary_pos_emb(key_value, cos, sin)
+ 
+         loss_context = kwargs.pop("attention_indexer_loss", None)
+-        segments = (
+-            [AttentionPreprocess(hidden_states, q_residual, position_ids, query, key_value, attention_mask)]
+-            if cp_preprocess is None
+-            else cp_preprocess.split(query, key_value, q_residual)
+-        )
++        cu_seqlens_ori_kv = cu_seqlens_cmp_kv = None
++        if cp_preprocess is None:
++            segments = [AttentionPreprocess(hidden_states, q_residual, position_ids, query, key_value, attention_mask)]
++            if cu_seqlens is not None and self.compressor is not None:
++                q_bounds = cu_seqlens.tolist()
++        elif cu_seqlens is not None:
++            if cp_tnd is None:
++                cp_tnd = packed_cp_metadata(
++                    cp_documents[0], cp_preprocess.offset, hidden_states.shape[1], hidden_states.device
++                )
++            segments = [cp_preprocess.pack(query, key_value, q_residual, cp_tnd)]
++            cu_seqlens, cu_seqlens_ori_kv = cp_tnd.q, cp_tnd.kv
++        else:
++            segments = cp_preprocess.split(query, key_value, q_residual)
+         outputs = []
+         for preprocess in segments:
+             hidden_states, q_residual, position_ids = (
+@@ -783,10 +880,21 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
+             indexer_inputs = None
+             compressed_key_value = compressed_indices = index_scores = None
+             if self.compressor is not None:
+-                if cu_seqlens is not None:
++                if cp_tnd is not None:
++                    compressed_key_value, compressed_indices = self.compressor(
++                        hidden_states,
++                        q_residual,
++                        position_ids,
++                        None,
++                        self.layer_idx,
++                        return_indices=True,
++                        kv_hidden_states=preprocess.kv_hidden_states,
++                        tnd=cp_tnd,
++                    )
++                    cu_seqlens_cmp_kv = cp_tnd.compressed(self.compressor.compress_rate).cu_seqlens
++                elif cu_seqlens is not None:
+                     packed_compression = []
+-                    boundaries = cu_seqlens.tolist()
+-                    for start, end in zip(boundaries[:-1], boundaries[1:]):  # noqa: RUF007
++                    for start, end in pairwise(q_bounds):
+                         rows = slice(start, end)
+                         result = self.compressor(
+                             hidden_states[:, rows],
+@@ -845,6 +953,9 @@ class DeepseekV4Attention(HFDeepseekV4Attention):
+                     indexer_inputs=indexer_inputs,
+                     indexer_loss_context=loss_context if fused_loss else None,
+                     cu_seqlens=cu_seqlens,
++                    cu_seqlens_ori_kv=cu_seqlens_ori_kv,
++                    cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
++                    tnd=cp_tnd,
+                     sliding_window_indices=shared_sliding_indices,
+                     query_positions=position_ids if cp_preprocess is not None else None,
+                 )
+@@ -1220,16 +1331,20 @@ class DeepseekV4Model(HFDeepseekV4Model):
+     ) -> MoeModelOutputWithPast:
+         """Run the backbone with native CP or unpadded document boundaries.
+ 
+-        ``cu_seqlens`` includes the leading zero and requires CP to be disabled.
++        ``cu_seqlens`` includes zero and spans global tokens before CP slicing.
+         """
+         if self.cp_group is not None:
+             source = input_ids if input_ids is not None else inputs_embeds
+             position_ids, documents = prepare_context_parallel_positions(
+-                source, position_ids, attention_mask, self.cp_group
++                source, position_ids, attention_mask, self.cp_group, cu_seqlens
+             )
+             attention_mask = {"smla": None}
+             use_cache = False
+             kwargs["cp_documents"] = documents
++            if cu_seqlens is not None:
++                length = source.shape[1]
++                offset = torch.distributed.get_rank(self.cp_group) * length
++                kwargs["cp_tnd"] = packed_cp_metadata(documents[0], offset, length, source.device)
+         reference = input_ids if inputs_embeds is None else inputs_embeds
+         sparse_metadata_enabled = (
+             self.training
+@@ -1401,6 +1516,9 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
+     requires an explicit backbone/head forward.
+     """
+ 
++    # Keep packed boundaries visible when VERL wraps the LM-head forward.
++    _verl_accepts_packed_cu_seqlens = True
++
+     def __init__(self, config: DeepseekV4Config) -> None:
+         """Assemble the model without changing process-wide operator selections."""
+         super().__init__(config)
+@@ -1485,7 +1603,7 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
+         """Run causal LM objectives with optional packed boundaries.
+ 
+         ``cu_seqlens`` contains cumulative token offsets including the leading zero
+-        for unpadded documents with context parallelism disabled. The existing
++        for global unpadded documents before native CP slicing. The existing
+         ``sfa_layout="TND"`` / ``actual_seq_len`` interface remains supported.
+         With the legacy TND interface, an additional ``cu_seqlens`` must match
+         ``actual_seq_len``; inconsistent boundaries raise ``ValueError``.
+@@ -1505,7 +1623,9 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
+             if actual_seq_len is None or actual_seq_len.dtype not in (torch.int32, torch.int64):
+                 raise ValueError("TND requires integer cumulative actual_seq_len")
+             ends = actual_seq_len.reshape(-1).tolist()
+-            if not ends or ends[-1] != input_ids.numel() or any(b <= a for a, b in zip([0] + ends, ends)):
++            cp_group = self.model.cp_group
++            cp_size = torch.distributed.get_world_size(cp_group) if cp_group is not None else 1
++            if not ends or ends[-1] != input_ids.numel() * cp_size or any(b <= a for a, b in zip([0] + ends, ends)):
+                 raise ValueError("actual_seq_len must strictly increase to total_tokens")
+             if use_cache or past_key_values is not None or inputs_embeds is not None:
+                 raise ValueError("TND requires input_ids without cache or inputs_embeds")
+@@ -1513,13 +1633,16 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
+                 attention_mask.shape != input_ids.shape or not bool(attention_mask.eq(1).all())
+             ):
+                 raise ValueError("TND input must be unpadded; use actual_seq_len for boundaries")
+-            if self.model.cp_group is not None or getattr(self.model, "_fsdp_turbo_context_parallel", None) is not None:
+-                raise NotImplementedError("V4 TND context parallelism is not supported")
++            if getattr(self.model, "_fsdp_turbo_context_parallel", None) is not None:
++                raise NotImplementedError("V4 TND requires native KV AllGather CP")
+             if self.config.attention_dropout:
+                 raise ValueError("TND requires attention_dropout=0")
+             expected = torch.cat(
+                 [torch.arange(b - a, device=input_ids.device) for a, b in zip([0] + ends, ends)]
+             ).unsqueeze(0)
++            if cp_group is not None:
++                offset = torch.distributed.get_rank(cp_group) * input_ids.shape[1]
++                expected = expected[:, offset : offset + input_ids.shape[1]]
+             if position_ids is not None and not torch.equal(position_ids, expected):
+                 raise ValueError("TND position_ids must restart at zero in every document")
+             position_ids = expected
+@@ -1531,7 +1654,9 @@ class DeepseekV4ForCausalLM(HFDeepseekV4ForCausalLM):
+             attention_mask = None
+             if labels is not None:
+                 labels = labels.clone()
+-                labels[:, ends[:-1]] = -100
++                offset = torch.distributed.get_rank(cp_group) * input_ids.shape[1] if cp_group is not None else 0
++                local_starts = [end - offset for end in ends[:-1] if offset <= end < offset + labels.shape[1]]
++                labels[:, local_starts] = -100
+         elif actual_seq_len is not None:
+             raise ValueError("actual_seq_len requires sfa_layout=TND")
+         if (
+diff --git a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2.py b/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2.py
+index 373b5da283a879ad442f0fdf5c6f5c8c24d4e51c..13a0cedec428ea390c77507379202e4b8830d523 100644
+--- a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2.py
++++ b/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2.py
+@@ -16,6 +16,7 @@
+ 
+ import torch
+ from fsdp_turbo.ops.registry import dispatch_op
++from fsdp_turbo.utils.model import TNDMetadata
+ 
+ from . import lightning_indexer_v2_eager  # noqa: F401
+ 
+@@ -33,6 +34,7 @@ def lightning_indexer_v2(
+     topk: int,
+     compress_ratio: int,
+     layout: str = "BSND",
++    tnd: TNDMetadata | None = None,
+     kv_sequence_length: int | None = None,
+     index_offset: int = 0,
+     attention_mask: torch.Tensor | None = None,
+@@ -47,6 +49,7 @@ def lightning_indexer_v2(
+ ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Select CSA keys, optionally generating candidates for subsequent layers.
+ 
++    TND uses Q[T,H,D], KV[Tcmp,D], W[T,H] and returns document-local int32[T,topk].
+     Q[B,S,H,D], KV[B,K,D], W[B,S,H] produce int32[B,S,topk] with -1
+     padding. With candidate_topk_blocks > 0, return a tuple with candidate
+     IDs/lengths [B*S,1,C]/[B*S,1]. Otherwise retain the original tensor return.
+@@ -63,10 +66,28 @@ def lightning_indexer_v2(
+     kv_sequence_length optionally supplies the uncompressed KV prefix length;
+     Q must be its contiguous suffix and query_start, if supplied, must agree.
+     """
+-    if layout != "BSND":
+-        raise NotImplementedError("Compressed-key selection currently implements only BSND")
++    if layout not in ("BSND", "TND"):
++        raise NotImplementedError("Compressed-key selection supports BSND and TND")
++    if (layout == "TND") != (tnd is not None):
++        raise ValueError("TND layout requires packed metadata, which BSND does not accept")
+     if topk < 0 or compress_ratio < 1:
+         raise ValueError("topk must be non-negative and compress_ratio positive")
++    if tnd is not None:
++        if (
++            kv_sequence_length is not None or query_start is not None or index_offset or attention_mask is not None
++            or reference_decode or reference_segment or candidate_topk_blocks > 0 or sort_by_position
++            or selection_tiles is not None
++        ):
++            raise NotImplementedError("TND supports document-local causal CSA selection only")
++        packed = tnd.compressed(compress_ratio)
++        if (
++            query.ndim != 3 or query.shape[0] != tnd.total_q or weights.shape != query.shape[:2]
++            or compressed_kv.shape != (packed.total, query.shape[-1])
++            or query.device != tnd.q.device or topk > packed.maximum
++        ):
++            raise ValueError("TND query, compressed KV, weights or topk disagree with the packed boundaries")
++        if not topk:
++            return query.new_empty((tnd.total_q, 0), dtype=torch.int32)
+     if kv_sequence_length is not None:
+         if kv_sequence_length < query.shape[1] or kv_sequence_length // compress_ratio != compressed_kv.shape[1]:
+             raise ValueError("Compressed keys must cover the KV prefix and Q must be its suffix")
+@@ -80,6 +101,7 @@ def lightning_indexer_v2(
+         topk,
+         compress_ratio=compress_ratio,
+         layout=layout,
++        **({"tnd": tnd} if tnd is not None else {}),
+         kv_sequence_length=kv_sequence_length,
+         index_offset=index_offset,
+         attention_mask=attention_mask,
+diff --git a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_ascendc.py b/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_ascendc.py
+index fdf742da08784505fc533c4115d72084f1123314..d913568f93004b55fd28b08c4ad2a77a86fc7f6d 100644
+--- a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_ascendc.py
++++ b/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_ascendc.py
+@@ -18,7 +18,7 @@ from functools import lru_cache
+ 
+ import torch
+ from fsdp_turbo.ops.registry import register_op
+-from fsdp_turbo.utils.model import canonical_contiguous
++from fsdp_turbo.utils.model import TNDMetadata, canonical_contiguous
+ 
+ try:
+     from cann_ops_transformer import lightning_indexer, lightning_indexer_metadata
+@@ -92,6 +92,7 @@ def lightning_indexer_v2_ascendc(
+     *,
+     compress_ratio: int,
+     layout: str,
++    tnd: TNDMetadata | None = None,
+     kv_sequence_length: int | None = None,
+     index_offset: int = 0,
+     attention_mask: torch.Tensor | None = None,
+@@ -109,6 +110,33 @@ def lightning_indexer_v2_ascendc(
+     Uncast inputs or candidate generation retain the legacy fused full-sequence
+     contract; ordinary BF16 CSA retains its original short-key/empty behavior.
+     """
++    if tnd is not None:
++        packed = tnd.compressed(compress_ratio)
++        options = dict(
++            cu_seqlens_q=tnd.q,
++            cu_seqlens_k=packed.cu_seqlens,
++            cmp_residual_k=packed.residual,
++            max_seqlen_q=tnd.max_q,
++            layout_q="TND",
++            layout_k="TND",
++            mask_mode=3,
++            cmp_ratio=compress_ratio,
++        )
++        metadata = lightning_indexer_metadata(
++            query.shape[1], 1, query.shape[2], topk,
++            batch_size=len(tnd.q_lengths), max_seqlen_k=packed.maximum, **options,
++        )
++        dtype = query.dtype if score_dtype is None else score_dtype
++        indices = lightning_indexer(
++            canonical_contiguous(query.to(dtype)),
++            canonical_contiguous(compressed_kv.to(dtype).unsqueeze(1)),
++            canonical_contiguous(weights.float()),
++            topk,
++            metadata=metadata,
++            return_value=1,
++            **options,
++        )[0]
++        return indices.reshape(tnd.total_q, topk).int()
+     batch, length, heads, dim = query.shape
+     if kv_sequence_length is not None and kv_sequence_length != length:
+         query_start = kv_sequence_length - length
+diff --git a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py b/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py
+index 61bf0d92d8d761cd89a288e39baeda0893ef207f..c985e200e73fa439063f9878dc2d9acece252711 100644
+--- a/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py
++++ b/fsdp_turbo/ops/lightning_indexer_v2/lightning_indexer_v2_eager.py
+@@ -16,6 +16,7 @@
+ 
+ import torch
+ from fsdp_turbo.ops.registry import register_op
++from fsdp_turbo.utils.model import TNDMetadata
+ 
+ 
+ @register_op("lightning_indexer_v2", "eager")
+@@ -27,6 +28,7 @@ def lightning_indexer_v2_eager(
+     *,
+     compress_ratio: int,
+     layout: str,
++    tnd: TNDMetadata | None = None,
+     kv_sequence_length: int | None = None,
+     index_offset: int = 0,
+     attention_mask: torch.Tensor | None = None,
+@@ -40,6 +42,28 @@ def lightning_indexer_v2_eager(
+     sort_by_position: bool = False,
+ ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Select compressed keys and optionally publish candidate block IDs."""
++    if tnd is not None:
++        result = query.new_full((tnd.total_q, topk), -1, dtype=torch.int32)
++        q_start = k_start = 0
++        counts = tnd.compressed(compress_ratio).lengths
++        for length, prefix, count in zip(tnd.q_lengths, tnd.kv_lengths, counts, strict=True):
++            rows = slice(q_start, q_start + length)
++            if count:
++                width = min(topk, count)
++                result[rows, :width] = lightning_indexer_v2_eager(
++                    query[None, rows],
++                    compressed_kv[None, k_start : k_start + count],
++                    weights[None, rows],
++                    width,
++                    compress_ratio=compress_ratio,
++                    layout="BSND",
++                    kv_sequence_length=prefix,
++                    score_dtype=score_dtype,
++                    selection_tiles=(128, count),
++                )[0]
++            q_start += length
++            k_start += count
++        return result
+     prefix_query = kv_sequence_length is not None and query_start is None
+     if prefix_query:
+         query_start = kv_sequence_length - query.shape[1]
+diff --git a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla.py b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla.py
+index b429725f238e1b0f827fc41db042464de324e766..120bb73527439642b2f17bb511173a278cc67ca5 100644
+--- a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla.py
++++ b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla.py
+@@ -19,6 +19,7 @@ from typing import NamedTuple
+ import torch
+ 
+ from fsdp_turbo.ops.registry import dispatch_op
++from fsdp_turbo.utils.model import TNDMetadata
+ 
+ from . import sparse_flash_mla_ascendc, sparse_flash_mla_eager  # noqa: F401
+ 
+@@ -39,6 +40,7 @@ def indexed_sparse_attention(
+     cu_seqlens: torch.Tensor | None = None,
+     cu_seqlens_ori_kv: torch.Tensor | None = None,
+     cu_seqlens_cmp_kv: torch.Tensor | None = None,
++    tnd: TNDMetadata | None = None,
+ ) -> torch.Tensor:
+     """Return differentiable indexed attention using ops.sparse_flash_mla.
+ 
+@@ -47,14 +49,25 @@ def indexed_sparse_attention(
+     A window_size declares a causal raw-KV window for CANN; None preserves
+     arbitrary raw indices using PyTorch, including noncausal draft attention.
+     TND uses Q [T,H,D], KV [Tkv,D] and cumulative document lengths; independent
+-    KV lengths support CP prefixes. The eager backend supports full-document TND without KV prefixes.
++    KV lengths support CP prefixes. Both eager and AscendC support document-local KV prefixes.
+     PyTorch applies attention_mask when its width covers the complete KV
+     (including compressed KV). CANN sliding-window attention supports only
+     absent or all-valid masks; masked tokens raise NotImplementedError.
+-    TND cumulative lengths are converted to INT32 on the query device.
++    TND offsets are 1D int32 or int64 tensors, optionally on CPU. AscendC validates host bounds
++    before copying them to the query device as INT32 for forward and backward.
++    Optional tnd reuses device offsets and host maxima prepared by the packed caller.
+     """
+     if query.numel() == 0:
+         raise ValueError("indexed_sparse_attention: empty query is not supported")
++    if tnd is not None:
++        packed = tnd.compressed(compress_ratio) if compressed_key_value is not None else None
++        if (
++            layout != "TND" or query.device != tnd.q.device or query.size(0) != tnd.total_q
++            or key_value.size(0) != tnd.total_kv or cu_seqlens is not tnd.q or cu_seqlens_ori_kv is not tnd.kv
++            or cu_seqlens_cmp_kv is not (packed.cu_seqlens if packed else None)
++            or (packed is not None and compressed_key_value.size(0) != packed.total)
++        ):
++            raise ValueError("Sparse attention tensors disagree with the shared TND metadata")
+     return dispatch_op(
+         "sparse_flash_mla",
+         query,
+@@ -71,6 +84,7 @@ def indexed_sparse_attention(
+         cu_seqlens=cu_seqlens,
+         cu_seqlens_ori_kv=cu_seqlens_ori_kv,
+         cu_seqlens_cmp_kv=cu_seqlens_cmp_kv,
++        **({"tnd": tnd} if tnd is not None else {}),
+         operation="attention",
+     )
+ 
+diff --git a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_ascendc.py b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_ascendc.py
+index 3a82c32a3096c0ca0866511bfbdcde9fe22f6b19..7f887674f78368922a8fd7404322c84409f23ce7 100644
+--- a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_ascendc.py
++++ b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_ascendc.py
+@@ -16,17 +16,20 @@
+ # torch.accelerator receives backend-specific methods during startup or first use.
+ # pylint: disable=no-member
+ 
++import logging
+ from contextlib import nullcontext
+ from functools import lru_cache
++from itertools import pairwise
+ 
+ import torch
+ 
+ from fsdp_turbo.ops.registry import register_op
+ from fsdp_turbo.utils.device import set_accelerator_compatible
+ from fsdp_turbo.utils.env import sparse_flash_mla_validation_enabled
+-from fsdp_turbo.utils.model import canonical_contiguous
++from fsdp_turbo.utils.log import print_rank
++from fsdp_turbo.utils.model import TNDMetadata, canonical_contiguous
+ 
+-from .sparse_flash_mla_eager import _indexed_sparse_attention
++from .sparse_flash_mla_eager import _indexed_sparse_attention, _tnd_segments
+ 
+ 
+ def _get_cann_ops():
+@@ -73,7 +76,7 @@ def _as_int32_cu_seqlens(cu_seqlens, device=None):
+     """Normalize cumulative sequence lengths at the CANN operator boundary."""
+     if cu_seqlens is None or (cu_seqlens.dtype == torch.int32 and (device is None or cu_seqlens.device == device)):
+         return cu_seqlens
+-    return cu_seqlens.to(device=device, dtype=torch.int32)
++    return cu_seqlens.to(device=device, dtype=torch.int32, non_blocking=True)
+ 
+ 
+ def _input_summary(
+@@ -479,6 +482,23 @@ def _backward_metadata(
+         )
+ 
+ 
++def _tnd_max_lengths(query, kv, compressed, ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv):
++    bounds, kv_bounds, counts = _tnd_segments(
++        query, kv, compressed, ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv
++    )
++    return (
++        max(end - start for start, end in pairwise(bounds)),
++        max(end - start for start, end in pairwise(kv_bounds)),
++        max(counts) if compressed is not None else 0,
++    )
++
++
++@lru_cache(maxsize=2)
++def _log_tnd_dispatch(multiple_documents: bool) -> None:
++    packing = "multiple" if multiple_documents else "single"
++    print_rank(logging.getLogger(__name__).info, f"SparseFlashMla AscendC layout=TND documents={packing}")
++
++
+ class _SparseFlashMlaFunction(torch.autograd.Function):
+     # Autograd Functions implement only the forward/backward signatures they support.
+     # pylint: disable=abstract-method,arguments-differ
+@@ -497,19 +517,29 @@ class _SparseFlashMlaFunction(torch.autograd.Function):
+         cu_seqlens,
+         cu_seqlens_ori_kv=None,
+         cu_seqlens_cmp_kv=None,
++        tnd_max_lengths=None,
++        tnd_residual=None,
+     ):
+         if layout == "TND":
+             _, num_query_heads, head_dim = query.shape
+             batch_size = cu_seqlens.numel() - 1
+             num_kv_heads = original_kv.shape[1]
+-            query_length = int(torch.diff(cu_seqlens).max().item())
+-            # The CP arm keeps each document's full prefix and its own compressed rows.
+-            cu_seqlens_kv = cu_seqlens if cu_seqlens_ori_kv is None else cu_seqlens_ori_kv
+-            original_kv_length = int(torch.diff(cu_seqlens_kv).max().item())
+-            sequence_lengths = torch.diff(cu_seqlens)
+-            if compressed_kv is not None:
++            if tnd_max_lengths is None:
++                tnd_max_lengths = _tnd_max_lengths(
++                    query, original_kv, compressed_kv, compress_ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv
++                )
++            query_length, original_kv_length, compressed_kv_length = tnd_max_lengths
++            cu_seqlens = _as_int32_cu_seqlens(cu_seqlens, query.device)
++            cu_seqlens_kv = (
++                cu_seqlens if cu_seqlens_ori_kv is None else _as_int32_cu_seqlens(cu_seqlens_ori_kv, query.device)
++            )
++            if tnd_residual is not None:
++                cu_seqlens_cmp = cu_seqlens_cmp_kv
++                residual = tnd_residual
++            elif compressed_kv is not None:
++                sequence_lengths = torch.diff(cu_seqlens_kv)
+                 if cu_seqlens_cmp_kv is not None:
+-                    cu_seqlens_cmp = cu_seqlens_cmp_kv
++                    cu_seqlens_cmp = _as_int32_cu_seqlens(cu_seqlens_cmp_kv, query.device)
+                 else:
+                     compressed_lengths = torch.div(sequence_lengths, compress_ratio, rounding_mode="floor")
+                     cu_seqlens_cmp = torch.nn.functional.pad(
+@@ -528,17 +558,8 @@ class _SparseFlashMlaFunction(torch.autograd.Function):
+             original_kv_length = original_kv.shape[1]
+             cu_seqlens_cmp = None
+             residual = original_kv_length % compress_ratio if compressed_kv is not None and compress_ratio != 1 else 0
++            compressed_kv_length = compressed_kv.shape[1] if compressed_kv is not None else 0
+         has_compressed_kv = compressed_kv is not None
+-        cu_seqlens = _as_int32_cu_seqlens(cu_seqlens, query.device)
+-        cu_seqlens_kv = _as_int32_cu_seqlens(cu_seqlens_kv, query.device)
+-        cu_seqlens_cmp = _as_int32_cu_seqlens(cu_seqlens_cmp, query.device)
+-        compressed_kv_length = (
+-            int(torch.diff(cu_seqlens_cmp).max().item())
+-            if layout == "TND" and has_compressed_kv
+-            else compressed_kv.shape[1]
+-            if has_compressed_kv
+-            else 0
+-        )
+         has_compressed_indices = compressed_indices is not None
+         topk = compressed_indices.shape[-1] if has_compressed_indices else 0
+         metadata_kwargs = dict(
+@@ -589,6 +610,8 @@ class _SparseFlashMlaFunction(torch.autograd.Function):
+             return_softmax_lse=True,
+         )
+ 
++        if layout == "TND":
++            _log_tnd_dispatch(batch_size > 1)
+         saved = [query, original_kv, result, softmax_lse, attention_sink]
+         if has_compressed_kv:
+             saved.append(compressed_kv)
+@@ -670,6 +693,8 @@ class _SparseFlashMlaFunction(torch.autograd.Function):
+             None,
+             None,
+             None,
++            None,
++            None,
+         )
+ 
+ 
+@@ -707,6 +732,7 @@ def _attention(
+     cu_seqlens: torch.Tensor | None = None,
+     cu_seqlens_ori_kv: torch.Tensor | None = None,
+     cu_seqlens_cmp_kv: torch.Tensor | None = None,
++    tnd: TNDMetadata | None = None,
+ ) -> torch.Tensor:
+     """Run SparseFlashMla in BSND or packed TND layout.
+ 
+@@ -720,6 +746,8 @@ def _attention(
+     query slice but reads each document's whole prefix.
+     """
+     layout = layout.upper()
++    compress_ratio = compress_ratio or 1
++    tnd_max_lengths = tnd_residual = None
+     if layout not in ("BSND", "TND"):
+         raise ValueError(f"SparseFlashMla layout must be BSND or TND, got {layout!r}")
+     if layout == "TND":
+@@ -729,42 +757,18 @@ def _attention(
+             raise ValueError("TND expects query [T,N,D] and original_kv [T,D]")
+         if compressed_kv is not None and compressed_kv.ndim != 2:
+             raise ValueError("TND expects compressed_kv with shape [Tcmp,D]")
+-        if cu_seqlens.dtype != torch.int32 or cu_seqlens.device != query.device:
+-            cu_seqlens = cu_seqlens.to(device=query.device, dtype=torch.int32)
+-        if cu_seqlens[0].item() != 0 or cu_seqlens[-1].item() != query.shape[0]:
+-            raise ValueError("TND cu_seqlens must span all query tokens")
+-        if not torch.all(cu_seqlens[1:] > cu_seqlens[:-1]).item():
+-            raise ValueError("TND cu_seqlens must be strictly increasing")
+-        kv_seqlens = cu_seqlens if cu_seqlens_ori_kv is None else cu_seqlens_ori_kv
+-        if kv_seqlens.dtype != torch.int32 or kv_seqlens.device != query.device:
+-            kv_seqlens = kv_seqlens.to(device=query.device, dtype=torch.int32)
+-        if original_kv.shape[0] != int(kv_seqlens[-1].item()):
+-            raise ValueError("TND original KV must span every KV cu_seqlens entry")
+-        if compressed_kv is not None:
+-            if cu_seqlens_cmp_kv is not None:
+-                expected_compressed_tokens = int(cu_seqlens_cmp_kv[-1].item())
+-            else:
+-                expected_compressed_tokens = int(
+-                    torch.div(
+-                        torch.diff(cu_seqlens),
+-                        compress_ratio,
+-                        rounding_mode="floor",
+-                    )
+-                    .sum()
+-                    .item()
+-                )
+-            if compressed_kv.shape[0] != expected_compressed_tokens:
+-                raise ValueError(
+-                    "TND compressed KV length must equal the sum of per-document "
+-                    f"floor(length / ratio): expected {expected_compressed_tokens}, "
+-                    f"got {compressed_kv.shape[0]}"
+-                )
+-            if compressed_indices is None and compress_ratio != 128:
+-                raise ValueError("SparseFlashMla HCA requires cmp_ratio=128 when compressed indices are absent.")
+-    else:
+-        if cu_seqlens is not None:
+-            raise ValueError("cu_seqlens must be None for BSND layout")
+-    compress_ratio = compress_ratio or 1
++        if tnd is None:
++            tnd_max_lengths = _tnd_max_lengths(
++                query, original_kv, compressed_kv, compress_ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv
++            )
++        else:
++            packed = tnd.compressed(compress_ratio) if compressed_kv is not None else None
++            tnd_max_lengths = (tnd.max_q, tnd.max_kv, packed.maximum if packed else 0)
++            tnd_residual = packed.residual if packed else None
++        if compressed_kv is not None and compressed_indices is None and compress_ratio != 128:
++            raise ValueError("SparseFlashMla HCA requires cmp_ratio=128 when compressed indices are absent.")
++    elif cu_seqlens is not None:
++        raise ValueError("cu_seqlens must be None for BSND layout")
+     if layout == "BSND":
+         _validate_sparse_flash_mla_inputs(
+             query,
+@@ -802,6 +806,8 @@ def _attention(
+         cu_seqlens,
+         cu_seqlens_ori_kv,
+         cu_seqlens_cmp_kv,
++        tnd_max_lengths,
++        tnd_residual,
+     )
+ 
+ 
+@@ -822,6 +828,7 @@ def sparse_flash_mla_ascendc(
+     cu_seqlens: torch.Tensor | None = None,
+     cu_seqlens_ori_kv: torch.Tensor | None = None,
+     cu_seqlens_cmp_kv: torch.Tensor | None = None,
++    tnd: TNDMetadata | None = None,
+     operation: str = "forward",
+     grad_output: torch.Tensor | None = None,
+     output: torch.Tensor | None = None,
+@@ -870,6 +877,7 @@ def sparse_flash_mla_ascendc(
+             cu_seqlens,
+             cu_seqlens_ori_kv,
+             cu_seqlens_cmp_kv,
++            tnd,
+         )
+     indices = _prepare_compressed_indices(compressed_topk_indices, query)
+     batch, length, heads, dim = query.shape
+diff --git a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
+index 4dca58692be729733d39f299a112917e3cf69dd2..416f43749b3ca756a41c696ec81983c32a062922 100644
+--- a/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
++++ b/fsdp_turbo/ops/sparse_flash_mla/sparse_flash_mla_eager.py
+@@ -14,9 +14,44 @@
+ 
+ """Portable sparse Flash MLA forward and explicit derivatives."""
+ 
++from itertools import accumulate, pairwise
++
+ import torch
+ 
+ from fsdp_turbo.ops.registry import register_op
++from fsdp_turbo.utils.model import TNDMetadata
++
++
++def _tnd_segments(query, key_value, compressed, ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv):
++    """Validate host offsets once, including prefixes crossing CP shard boundaries."""
++    for offsets in (cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv):
++        if offsets is not None and (offsets.ndim != 1 or offsets.dtype not in (torch.int32, torch.int64)):
++            raise ValueError("TND cumulative lengths must be one-dimensional integer tensors")
++    bounds = cu_seqlens.tolist()
++    if (
++        len(bounds) < 2
++        or bounds[0] != 0
++        or bounds[-1] != query.shape[0]
++        or any(end <= start for start, end in pairwise(bounds))
++    ):
++        raise ValueError("TND cu_seqlens must strictly increase from zero to the token count")
++    kv_bounds = bounds if cu_seqlens_ori_kv is None else cu_seqlens_ori_kv.tolist()
++    if (
++        len(kv_bounds) != len(bounds)
++        or kv_bounds[0] != 0
++        or kv_bounds[-1] != key_value.shape[0]
++        or any(
++            kv_end - kv_start < end - start
++            for (kv_start, kv_end), (start, end) in zip(pairwise(kv_bounds), pairwise(bounds), strict=True)
++        )
++    ):
++        raise ValueError("TND KV boundaries must provide a prefix at least as long as each query segment")
++    counts = [(end - start) // ratio for start, end in pairwise(kv_bounds)]
++    if cu_seqlens_cmp_kv is not None and cu_seqlens_cmp_kv.tolist() != list(accumulate(counts, initial=0)):
++        raise ValueError("Compressed KV boundaries must match per-document KV compression lengths")
++    if compressed is not None and compressed.shape[0] != sum(counts):
++        raise ValueError("TND compressed KV length must match per-document KV compression lengths")
++    return bounds, kv_bounds, counts
+ 
+ 
+ def _indexed_sparse_attention(
+@@ -41,38 +76,23 @@ def _indexed_sparse_attention(
+     if layout.upper() == "TND":
+         if cu_seqlens is None or query.ndim != 3 or key_value.ndim != 2:
+             raise ValueError("TND requires Q [T,N,D], KV [T,D] and cu_seqlens")
+-        bounds = cu_seqlens.tolist()
+-        if (
+-            len(bounds) < 2
+-            or bounds[0] != 0
+-            or bounds[-1] != query.shape[0]
+-            or any(b <= a for a, b in zip(bounds[:-1], bounds[1:]))  # noqa: RUF007
+-        ):
+-            raise ValueError("cu_seqlens must strictly increase from zero to the token count")
+-        if cu_seqlens_ori_kv is not None and not torch.equal(cu_seqlens, cu_seqlens_ori_kv):
+-            raise NotImplementedError("Eager TND currently requires full document KV")
+-        if key_value.shape[0] != query.shape[0]:
+-            raise ValueError("Eager TND requires matching query and KV token counts")
+-        expected_compressed = torch.nn.functional.pad(
+-            torch.diff(cu_seqlens).div(compress_ratio, rounding_mode="floor").cumsum(0), (1, 0)
++        bounds, kv_bounds, compressed_counts = _tnd_segments(
++            query, key_value, compressed_key_value, compress_ratio, cu_seqlens, cu_seqlens_ori_kv, cu_seqlens_cmp_kv
+         )
+-        if cu_seqlens_cmp_kv is not None and not torch.equal(cu_seqlens_cmp_kv, expected_compressed):
+-            raise NotImplementedError("Eager TND requires full document compressed KV")
+-        if compressed_key_value is not None and compressed_key_value.shape[0] != expected_compressed[-1].item():
+-            raise ValueError("Compressed KV must match per-document compression lengths")
+         if attention_mask is not None:
+             raise ValueError("TND uses document boundaries rather than padding masks")
+         compressed_offset = 0
+         outputs = []
+-        for start, end in zip(bounds[:-1], bounds[1:]):  # noqa: RUF007
+-            count = (end - start) // compress_ratio
++        for (start, end), (kv_start, kv_end), count in zip(
++            pairwise(bounds), pairwise(kv_bounds), compressed_counts, strict=True
++        ):
+             compressed = None
+             if compressed_key_value is not None:
+                 compressed = compressed_key_value[compressed_offset : compressed_offset + count].unsqueeze(0)
+             outputs.append(
+                 _indexed_sparse_attention(
+                     query[start:end].unsqueeze(0),
+-                    key_value[start:end].unsqueeze(0),
++                    key_value[kv_start:kv_end].unsqueeze(0),
+                     attention_sink,
+                     topk_indices[start:end].unsqueeze(0),
+                     softmax_scale,
+@@ -172,6 +192,7 @@ def sparse_flash_mla_eager(
+     cu_seqlens: torch.Tensor | None = None,
+     cu_seqlens_ori_kv: torch.Tensor | None = None,
+     cu_seqlens_cmp_kv: torch.Tensor | None = None,
++    tnd: TNDMetadata | None = None,
+ ) -> torch.Tensor | tuple[torch.Tensor, ...]:
+     """Dispatch portable attention or explicit derivatives using one backend."""
+     if operation == "attention":
+diff --git a/fsdp_turbo/utils/model.py b/fsdp_turbo/utils/model.py
+index cbf5a63cb524f3007b7784a0d256802825e9ca5f..0b1bdb046ebcef9a3fd6482fd9372be4752a9e45 100644
+--- a/fsdp_turbo/utils/model.py
++++ b/fsdp_turbo/utils/model.py
+@@ -14,6 +14,7 @@
+ """Shared model-construction and tensor-layout helpers for examples and system tests."""
+ 
+ import logging
++from itertools import accumulate, pairwise
+ 
+ import torch
+ from torch import nn
+@@ -205,3 +206,51 @@ def canonical_contiguous(tensor: torch.Tensor) -> torch.Tensor:
+     if tensor.stride() == _dense_strides(tensor.shape):
+         return tensor
+     return tensor.reshape(-1).clone().view(tensor.shape)
++
++
++class TNDMetadata:
++    """Share validated suffix-query and KV boundaries across layers of one packed forward."""
++
++    def __init__(self, q: list[int], kv: list[int], device: torch.device) -> None:
++        """Upload both cumulative lengths once, keeping host lengths for shape checks."""
++        if len(q) < 2 or len(q) != len(kv) or q[0] or kv[0]:
++            raise ValueError("TND offsets must start at zero and describe the same documents")
++        self.q_lengths = tuple(b - a for a, b in pairwise(q))
++        self.kv_lengths = tuple(b - a for a, b in pairwise(kv))
++        if any(n <= 0 or n > k for n, k in zip(self.q_lengths, self.kv_lengths, strict=True)):
++            raise ValueError("Each TND query must be a nonempty suffix of its KV sequence")
++        self.total_q, self.total_kv = q[-1], kv[-1]
++        self.max_q, self.max_kv = max(self.q_lengths), max(self.kv_lengths)
++        offsets = torch.tensor([q, kv], dtype=torch.int32, device="cpu").to(device, non_blocking=True)
++        self.q, self.kv = offsets.unbind()
++        self._compressed: dict[int, TNDCompression] = {}
++
++    def compressed(self, ratio: int) -> "TNDCompression":
++        """Build document-local compression metadata once for each ratio used."""
++        if ratio not in self._compressed:
++            self._compressed[ratio] = TNDCompression(self, ratio)
++        return self._compressed[ratio]
++
++
++class TNDCompression:
++    """Map complete, non-overlapping windows to the original packed KV tokens."""
++
++    def __init__(self, batch: TNDMetadata, ratio: int) -> None:
++        """Drop incomplete tails independently and reset compressed positions per document."""
++        if ratio <= 0:
++            raise ValueError("TND compression ratio must be positive")
++        self.lengths = tuple(n // ratio for n in batch.kv_lengths)
++        bounds = list(accumulate(self.lengths, initial=0))
++        self.total, self.maximum = bounds[-1], max(self.lengths)
++        device = batch.q.device
++        residual = [n % ratio for n in batch.kv_lengths]
++        data = torch.tensor(bounds + residual, dtype=torch.int32, device="cpu").to(device, non_blocking=True)
++        self.cu_seqlens, self.residual = data.split([len(bounds), len(residual)])
++        # Repeat group offsets with a known output size to avoid device synchronization.
++        groups = torch.arange(self.total, device=device)
++        docs = torch.repeat_interleave(torch.diff(self.cu_seqlens).long(), output_size=self.total)
++        positions = (groups - self.cu_seqlens.index_select(0, docs)) * ratio
++        self.positions = positions.unsqueeze(0)
++        self.first = (positions == 0).view(1, -1, 1, 1)
++        starts = batch.kv.index_select(0, docs) + positions
++        self.tokens = (starts[:, None] + torch.arange(ratio, device=device)).flatten()
+diff --git a/tests/unit_tests/ops/test_sparse_flash_mla_strides.py b/tests/unit_tests/ops/test_sparse_flash_mla_strides.py
+index 33d351ed7e81d90fc97f3d0fe494b9ea294359d6..c2435c7c38944dbf0b048d1916d39a0c7b88979e 100644
+--- a/tests/unit_tests/ops/test_sparse_flash_mla_strides.py
++++ b/tests/unit_tests/ops/test_sparse_flash_mla_strides.py
+@@ -142,3 +142,140 @@ def test_uncompressed_attention_passes_one_ratio_to_cann(layout, ratio, monkeypa
+     finally:
+         backend._cached_forward_metadata.cache_clear()
+         backend._cached_backward_metadata.cache_clear()
++
++
++@pytest.mark.parametrize("ratio,kv_length", [(4, 9), (128, 129)])
++@pytest.mark.parametrize("explicit_compressed_bounds", [False, True])
++def test_tnd_prefix_metadata_uses_kv_lengths(ratio, kv_length, explicit_compressed_bounds, monkeypatch):
++    from types import SimpleNamespace
++
++    calls = []
++
++    def check(kwargs):
++        assert kwargs["cu_seqlens_q"].tolist() == [0, 2]
++        assert kwargs["cu_seqlens_ori_kv"].tolist() == [0, kv_length]
++        assert kwargs["cu_seqlens_cmp_kv"].tolist() == [0, kv_length // ratio]
++        assert kwargs["cmp_residual_kv"].tolist() == [kv_length % ratio]
++
++    def metadata(**kwargs):
++        check(kwargs)
++        calls.append("metadata")
++        return torch.empty(1)
++
++    def forward(query, **kwargs):
++        check(kwargs)
++        calls.append("forward")
++        return torch.zeros_like(query), torch.zeros(query.shape[:-1])
++
++    def backward(query, grad, result, lse, **kwargs):
++        check(kwargs)
++        calls.append("backward")
++        return (
++            torch.ones_like(query), torch.ones_like(kwargs["ori_kv"]),
++            torch.ones_like(kwargs["cmp_kv"]), torch.ones_like(kwargs["sinks"]),
++        )
++
++    ops = SimpleNamespace(
++        sparse_flash_mla_metadata=metadata, sparse_flash_mla_grad_metadata=metadata,
++        sparse_flash_mla=forward, sparse_flash_mla_grad=backward,
++    )
++    monkeypatch.setattr(backend, "_get_cann_ops", lambda: ops)
++    monkeypatch.setattr(backend, "_cmp_mask_mode", lambda *args: 3)
++    query = torch.ones(2, 1, 16, requires_grad=True)
++    kv = torch.ones(kv_length, 1, 16, requires_grad=True)
++    compressed = torch.ones(kv_length // ratio, 1, 16, requires_grad=True)
++    sinks = torch.zeros(1, requires_grad=True)
++    result = backend._SparseFlashMlaFunction.apply(
++        query, kv, compressed, None, sinks, 0.25, ratio, 4, "TND",
++        torch.tensor([0, 2], dtype=torch.int32), torch.tensor([0, kv_length], dtype=torch.int32),
++        torch.tensor([0, kv_length // ratio], dtype=torch.int32) if explicit_compressed_bounds else None,
++    )
++    result.sum().backward()
++    assert calls == ["metadata", "forward", "metadata", "backward"]
++    for value in (query, kv, compressed, sinks):
++        torch.testing.assert_close(value.grad, torch.ones_like(value))
++
++
++@pytest.mark.parametrize("device", ["cpu", "meta"])
++@pytest.mark.parametrize(
++    "ratio,explicit_compressed_bounds", [(1, False), (4, False), (4, True), (128, False), (128, True)]
++)
++def test_tnd_packed_metadata_avoids_scalar_reads(device, ratio, explicit_compressed_bounds, monkeypatch):
++    """A shard may see a long KV prefix and a document with no compressed rows."""
++    prefix = 2 * ratio + 1
++    kwargs = {
++        "layout": "TND",
++        "cu_seqlens": torch.tensor([0, 2, 5]),
++        "cu_seqlens_ori_kv": torch.tensor([0, prefix, prefix + 3]),
++    }
++    # Meta tensors fail if the backend tries to read back uploaded offsets.
++    with torch.device(device):
++        query = torch.ones(5, 1, 16, requires_grad=True)
++        kv = torch.ones(prefix + 3, 16, requires_grad=True)
++        sinks = torch.zeros(1, requires_grad=True)
++        compressed = torch.ones(2, 16, requires_grad=True) if ratio > 1 else None
++        indices = torch.zeros(5, 1, dtype=torch.int32) if ratio == 4 else None
++    if explicit_compressed_bounds and compressed is not None:
++        kwargs["cu_seqlens_cmp_kv"] = torch.tensor([0, 2, 2])
++
++    ops = mock.Mock()
++    ops.sparse_flash_mla.return_value = (torch.zeros_like(query), query.new_zeros(query.shape[:-1]))
++    ops.sparse_flash_mla_grad.return_value = (
++        torch.ones_like(query),
++        torch.ones_like(kv).unsqueeze(1),
++        torch.ones_like(compressed).unsqueeze(1) if compressed is not None else None,
++        torch.ones_like(sinks),
++    )
++    monkeypatch.setattr(backend, "_get_cann_ops", lambda: ops)
++    monkeypatch.setattr(backend, "_cmp_mask_mode", lambda *args: 0)
++    with mock.patch.object(torch.Tensor, "item", side_effect=AssertionError("unexpected scalar read")):
++        output = backend._attention(query, kv, compressed, indices, sinks, 0.25, ratio, 4, **kwargs)
++        output.sum().backward()
++
++    for metadata in (ops.sparse_flash_mla_metadata, ops.sparse_flash_mla_grad_metadata):
++        metadata.assert_called_once()
++        attrs = metadata.call_args.kwargs
++        assert attrs["max_seqlen_q"] == 3
++        assert attrs["max_seqlen_ori_kv"] == prefix
++        assert attrs["max_seqlen_cmp_kv"] == (2 if compressed is not None else 0)
++        assert attrs["cu_seqlens_q"].dtype == attrs["cu_seqlens_ori_kv"].dtype == torch.int32
++        assert attrs["cu_seqlens_q"].device == attrs["cu_seqlens_ori_kv"].device == query.device
++        if compressed is not None:
++            assert attrs["cu_seqlens_cmp_kv"].device == attrs["cmp_residual_kv"].device == query.device
++        if compressed is not None and device == "cpu":
++            assert attrs["cu_seqlens_cmp_kv"].tolist() == [0, 2, 2]
++            assert attrs["cmp_residual_kv"].tolist() == [1, 3]
++    for value in (query, kv, compressed, sinks):
++        if value is not None:
++            torch.testing.assert_close(value.grad, torch.ones_like(value))
++
++
++@pytest.mark.parametrize(
++    ("q_bounds", "kv_bounds", "cmp_bounds", "message"),
++    [
++        ([0, 2.5, 5], [0, 9, 12], [0, 2, 2], "integer tensors"),
++        ([0, 0, 5], [0, 9, 12], [0, 2, 2], "strictly increase"),
++        ([0, 2, 5], [0, 10, 12], [0, 2, 2], "prefix"),
++        ([0, 2, 5], [0, 9, 12], [0, 1, 2], "Compressed KV boundaries"),
++    ],
++)
++def test_tnd_rejects_invalid_segments_before_dispatch(q_bounds, kv_bounds, cmp_bounds, message):
++    with (
++        mock.patch.object(backend._SparseFlashMlaFunction, "apply") as kernel,
++        pytest.raises(ValueError, match=message),
++    ):
++        backend._attention(
++            torch.empty(5, 1, 16),
++            torch.empty(12, 16),
++            torch.empty(2, 16),
++            torch.zeros(5, 1, dtype=torch.int32),
++            torch.zeros(1),
++            0.25,
++            4,
++            4,
++            layout="TND",
++            cu_seqlens=torch.tensor(q_bounds),
++            cu_seqlens_ori_kv=torch.tensor(kv_bounds),
++            cu_seqlens_cmp_kv=torch.tensor(cmp_bounds),
++        )
++    kernel.assert_not_called()
+diff --git a/tests/unit_tests/test_deepseek_v4_smla_cp.py b/tests/unit_tests/test_deepseek_v4_smla_cp.py
+index 9cdc24e2088c6cea60195bdb803b9b7c5aa4c8fd..a172fc0832802f5a91eb2dd72e7094d7c3504162 100755
+--- a/tests/unit_tests/test_deepseek_v4_smla_cp.py
++++ b/tests/unit_tests/test_deepseek_v4_smla_cp.py
+@@ -2,6 +2,7 @@
+ 
+ from datetime import timedelta
+ from types import SimpleNamespace
++from unittest.mock import patch
+ 
+ import pytest
+ import torch
+@@ -9,7 +10,9 @@ import torch.distributed as dist
+ import torch.multiprocessing as mp
+ from fsdp_turbo.models.deepseek.deepseek_v4.modeling import DeepseekV4ForCausalLM
+ from transformers.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
+-from transformers.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4ForCausalLM as HFDeepseekV4ForCausalLM
++from transformers.models.deepseek_v4.modeling_deepseek_v4 import (
++    DeepseekV4ForCausalLM as HFDeepseekV4ForCausalLM,
++)
+ 
+ 
+ @pytest.fixture(autouse=True)
+@@ -272,12 +275,13 @@ def test_smla_rejects_attention_masks(eager_backend, mask):
+         model(input_ids=torch.ones(1, len(mask), dtype=torch.long), attention_mask=torch.tensor([mask]))
+ 
+ 
+-def _cp_forward_and_backward_worker(rank, rendezvous):
++def _cp_forward_and_backward_worker(rank, rendezvous, world_size=2, tnd=False):
++    from fsdp_turbo.models.deepseek.deepseek_v4 import modeling
+     from fsdp_turbo.ops import registry
+ 
+     torch.set_num_threads(1)
+     registry.set_ops_backend_config({"sparse_flash_mla": "eager"})
+-    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=90))
++    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=90))
+     try:
+         for packed in (False, True):
+             torch.manual_seed(53)
+@@ -287,9 +291,10 @@ def _cp_forward_and_backward_worker(rank, rendezvous):
+             candidate = _cp_model(config)
+             candidate.load_state_dict(reference.state_dict())
+             candidate.set_context_parallel_group(dist.group.WORLD)
+-            full_hidden = torch.randn(2, 16, config.hidden_size, requires_grad=True)
+-            gradient = torch.randn(2, 16, config.vocab_size)
+-            lengths = [(3, 13), (9, 7)] if packed else [(16,), (16,)]
++            batch = 1 if tnd else 2
++            full_hidden = torch.randn(batch, 16, config.hidden_size, requires_grad=True)
++            gradient = torch.randn(batch, 16, config.vocab_size)
++            lengths = ([(3, 6, 7)] if tnd else [(3, 13), (9, 7)]) if packed else [(16,)] * batch
+             positions = torch.stack([torch.cat([torch.arange(length) for length in row]) for row in lengths])
+             expected = torch.cat(
+                 [
+@@ -301,9 +306,23 @@ def _cp_forward_and_backward_worker(rank, rendezvous):
+                 ],
+                 dim=0,
+             )
+-            shard = slice(rank * 8, (rank + 1) * 8)
++            local_length = 16 // world_size
++            shard = slice(rank * local_length, (rank + 1) * local_length)
+             hidden = full_hidden[:, shard].detach().clone().requires_grad_()
+-            actual = candidate(inputs_embeds=hidden, position_ids=positions[:, shard] if packed else None).logits
++            extra = {"cu_seqlens": torch.tensor([0] + list(torch.tensor(lengths[0]).cumsum(0)), dtype=torch.int32)} if tnd else {}
++            with patch.object(modeling, "indexed_sparse_attention", wraps=modeling.indexed_sparse_attention) as op:
++                actual = candidate(
++                    inputs_embeds=hidden, position_ids=positions[:, shard] if packed else None, **extra
++                ).logits
++            if tnd:
++                assert op.call_count == config.num_hidden_layers
++                if packed and world_size == 2:
++                    q, kv, cmp = ([0, 3, 8], [0, 3, 8], [0, 0, 1]) if rank == 0 else ([0, 1, 8], [0, 6, 13], [0, 1, 2])
++                    for call in op.call_args_list:
++                        assert call.kwargs["layout"] == "TND"
++                        assert call.kwargs["cu_seqlens"].tolist() == q
++                        assert call.kwargs["cu_seqlens_ori_kv"].tolist() == kv
++                    assert op.call_args_list[1].kwargs["cu_seqlens_cmp_kv"].tolist() == cmp
+             torch.testing.assert_close(actual, expected[:, shard], atol=2e-5, rtol=2e-4)
+             (actual * gradient[:, shard]).sum().backward()
+             (expected * gradient).sum().backward()
+@@ -447,11 +466,71 @@ def test_native_checkpoint_converts_experts_without_external_library(tmp_path):
+         torch.testing.assert_close(loaded.state_dict()[name], value, rtol=0, atol=0)
+ 
+ 
+-def test_native_cp_rejects_tnd_layout():
++def test_native_cp_rejects_incomplete_global_tnd_bounds():
+     model = _cp_model(_small_config())
+-    with pytest.raises(NotImplementedError, match="TND context parallelism"):
+-        model(
+-            input_ids=torch.ones(1, 8, dtype=torch.long),
+-            sfa_layout="TND",
+-            actual_seq_len=torch.tensor([3, 8]),
+-        )
++    with pytest.raises(ValueError, match="global packed input"):
++        model(input_ids=torch.ones(1, 8, dtype=torch.long), cu_seqlens=torch.tensor([0, 3, 7]))
++
++
++@pytest.mark.parametrize("world_size", [2, 4])
++def test_tnd_cp_matches_independent_hf_documents(tmp_path, world_size):
++    mp.spawn(
++        _cp_forward_and_backward_worker,
++        args=((tmp_path / "tnd_rendezvous").as_uri(), world_size, True),
++        nprocs=world_size,
++        join=True,
++    )
++
++
++def test_legacy_tnd_accepts_native_cp(eager_backend):
++    torch.manual_seed(67)
++    cfg = _small_config()
++    reference = HFDeepseekV4ForCausalLM(cfg)
++    candidate = _cp_model(cfg)
++    candidate.load_state_dict(reference.state_dict())
++    ids = torch.randint(0, cfg.vocab_size, (1, 16))
++    actual = candidate(ids, sfa_layout="TND", actual_seq_len=torch.tensor([3, 16])).logits
++    expected = torch.cat([reference(part).logits for part in ids.split([3, 13], dim=1)], dim=1)
++    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
++
++
++@pytest.mark.parametrize("lengths", [(3, 9, 17, 6), (1, 2, 3)])
++def test_tnd_cp_shares_metadata_and_batches_projection(lengths, eager_backend):
++    from itertools import accumulate
++
++    from fsdp_turbo.models.deepseek.deepseek_v4 import modeling
++
++    torch.manual_seed(325)
++    config = _small_config(num_hash_layers=0)
++    config.compress_rates["heavily_compressed_attention"] = 8
++    candidate = _cp_model(config)
++    reference = HFDeepseekV4ForCausalLM(config)
++    reference.load_state_dict(candidate.state_dict())
++    hidden = torch.randn(1, sum(lengths), config.hidden_size, requires_grad=True)
++    source = hidden.detach().clone().requires_grad_()
++    expected = torch.cat([reference(inputs_embeds=x).logits for x in source.split(lengths, dim=1)], dim=1)
++    bounds = torch.tensor(list(accumulate(lengths, initial=0)), dtype=torch.int32)
++    csa = candidate.model.layers[1].self_attn.compressor
++    with (
++        patch.object(modeling, "indexed_sparse_attention", wraps=modeling.indexed_sparse_attention) as attention,
++        patch.object(modeling, "lightning_indexer_v2", wraps=modeling.lightning_indexer_v2) as indexer,
++        patch.object(csa.kv_proj, "forward", wraps=csa.kv_proj.forward) as project,
++        patch.object(csa.indexer.kv_proj, "forward", wraps=csa.indexer.kv_proj.forward) as index_project,
++    ):
++        actual = candidate(inputs_embeds=hidden, cu_seqlens=bounds).logits
++    assert project.call_count == index_project.call_count == indexer.call_count == 1
++    metadata = indexer.call_args.kwargs["tnd"]
++    assert indexer.call_args.kwargs["layout"] == "TND"
++    assert all(call.kwargs["tnd"] is metadata for call in attention.call_args_list)
++    indices = attention.call_args_list[1].kwargs["compressed_topk_indices"]
++    if max(lengths) < 4:
++        assert indices is None
++    else:
++        assert indices.dtype == torch.int32
++        assert indices.shape == (sum(lengths), max(lengths) // 4)
++        assert (indices[: lengths[0]] == -1).all()
++    torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-4)
++    grad = torch.randn_like(expected)
++    actual.backward(grad)
++    expected.backward(grad)
++    torch.testing.assert_close(hidden.grad, source.grad, atol=1e-4, rtol=1e-3)
