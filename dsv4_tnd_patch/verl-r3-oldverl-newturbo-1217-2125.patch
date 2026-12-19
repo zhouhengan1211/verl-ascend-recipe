@@ -1,0 +1,1709 @@
+From 65cd064e27781cacb71310fb937124cad8870421 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 19 Dec 2026 02:41:54 +0000
+Subject: [PATCH 1/2] feat: snapshot supplied R3 replay and FSDPTurbo weight
+ export changes
+
+Assisted-by: OpenAI Codex
+Signed-off-by: Codex <codex@localhost>
+---
+ docs/advance/fsdp_turbo_backend.rst           |  16 +
+ ...est_fsdp_turbo_export_hf_weights_on_cpu.py | 177 +++++++++++
+ .../test_fsdp_turbo_router_replay_on_cpu.py   | 283 ++++++++++++++++++
+ .../test_fsdp_turbo_expert_export_on_cpu.py   | 239 +++++++++++++++
+ .../test_fsdp_turbo_model_selection_on_cpu.py |  73 +++++
+ .../test_fsdp_turbo_rank0_loading_on_cpu.py   | 169 +++++++++++
+ verl/utils/distributed/device.py              |  33 +-
+ verl/workers/engine/fsdp/fsdp_turbo_impl.py   | 163 +++++++++-
+ verl/workers/engine/fsdp/transformer_impl.py  |  57 +++-
+ .../engine/fsdp/utils/moe_weight_export.py    | 108 +++++++
+ verl/workers/engine_workers.py                |  11 +-
+ 11 files changed, 1284 insertions(+), 45 deletions(-)
+ create mode 100644 tests/workers/engine/test_fsdp_turbo_export_hf_weights_on_cpu.py
+ create mode 100644 tests/workers/engine/test_fsdp_turbo_router_replay_on_cpu.py
+ create mode 100644 tests/workers/test_fsdp_turbo_expert_export_on_cpu.py
+ create mode 100644 tests/workers/test_fsdp_turbo_model_selection_on_cpu.py
+ create mode 100644 tests/workers/test_fsdp_turbo_rank0_loading_on_cpu.py
+ create mode 100644 verl/workers/engine/fsdp/utils/moe_weight_export.py
+
+diff --git a/docs/advance/fsdp_turbo_backend.rst b/docs/advance/fsdp_turbo_backend.rst
+index c5186fb35cdc9ce75ba85e6032a6386b170b49ec..1f14d07497f3e0a0389b1de02c65a17190a183de 100644
+--- a/docs/advance/fsdp_turbo_backend.rst
++++ b/docs/advance/fsdp_turbo_backend.rst
+@@ -284,3 +284,19 @@ Source of truth
+   exports ``PYTHONPATH``).
+ * ``.github/workflows/nightly_ascend.yml``: NPU nightly CI workflow (turbo job
+   ``nightlyCI_grpo_qwen3_5_2b_fsdp_turbo_vllm_ascend``, scheduled daily).
++
++Rollout Routing Replay
++----------------------
++
++``FSDPTurboEngineWithLMHead`` delegates Rollout Routing Replay
++directly to FSDPTurbo's ``distributed.router_replay_plan``. Configure explicit
++``distributed.router_replay_plan.apply_modules`` and ``num_experts`` in your FSDPTurbo YAML config
++(or via Hydra overrides as shown below; use ``["model.language_model.layers.{*}.mlp.gate"]`` for
++Qwen3.5 VLM models), then enable rollout capture and replay in verl:
++
++.. code-block:: bash
++
++   actor_rollout_ref.rollout.enable_rollout_routing_replay=true
++   +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3
++   +actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.router_replay_plan.apply_modules='["model.layers.{*}.mlp.gate"]'
++   +actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.router_replay_plan.num_experts=128
+diff --git a/tests/workers/engine/test_fsdp_turbo_export_hf_weights_on_cpu.py b/tests/workers/engine/test_fsdp_turbo_export_hf_weights_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..23cb27ba8a5d8cc32eb0b3b3a59bc44eef144570
+--- /dev/null
++++ b/tests/workers/engine/test_fsdp_turbo_export_hf_weights_on_cpu.py
+@@ -0,0 +1,177 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import sys
++import types
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from verl.workers.engine.fsdp import fsdp_turbo_impl, transformer_impl
++from verl.workers.engine.fsdp.fsdp_turbo_impl import FSDPTurboEngineWithLMHead
++
++
++def _make_engine(turbo=None, quantizer=None):
++    engine = object.__new__(FSDPTurboEngineWithLMHead)
++    engine._turbo = turbo
++    engine._rollout_weight_quantizer = quantizer
++    engine._is_lora = False
++    return engine
++
++
++def test_get_per_tensor_param_delegates_to_turbo_export_hf_weights_lazily(monkeypatch):
++    consumed = []
++
++    def _raw_stream():
++        for idx, (name, tensor) in enumerate(
++            [
++                ("model.layers.0.moe.gate_up_proj", torch.tensor([[1.0, 2.0], [3.0, 4.0]])),
++                ("model.norm.weight", torch.tensor([5.0, 6.0])),
++            ]
++        ):
++            consumed.append(idx)
++            yield name, tensor
++
++    class _StubTurbo:
++        def export_hf_weights(self, weights):
++            for name, tensor in weights:
++                if name.endswith(".gate_up_proj"):
++                    prefix = name[: -len(".gate_up_proj")]
++                    gate, up = tensor.chunk(2, dim=0)
++                    yield f"{prefix}.gate_proj.weight", gate.contiguous()
++                    yield f"{prefix}.up_proj.weight", up.contiguous()
++                else:
++                    yield name, tensor
++
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead,
++        "_get_per_tensor_param",
++        lambda self, layered_summon=False, base_sync_done=False, **kw: (_raw_stream(), None),
++    )
++
++    engine = _make_engine(turbo=_StubTurbo())
++    weights, peft_config = engine.get_per_tensor_param()
++    assert peft_config is None
++    assert not consumed
++
++    first_name, first_tensor = next(weights)
++    assert first_name == "model.layers.0.moe.gate_proj.weight"
++    assert torch.equal(first_tensor, torch.tensor([[1.0, 2.0]]))
++    assert consumed == [0]
++
++    rest = dict(weights)
++    assert set(rest) == {"model.layers.0.moe.up_proj.weight", "model.norm.weight"}
++    assert torch.equal(rest["model.layers.0.moe.up_proj.weight"], torch.tensor([[3.0, 4.0]]))
++    assert torch.equal(rest["model.norm.weight"], torch.tensor([5.0, 6.0]))
++
++
++def test_export_hf_weights_runs_before_rollout_quantizer_and_for_hf_ckpt_export(monkeypatch):
++    order = []
++
++    class _StubTurbo:
++        def export_hf_weights(self, weights):
++            for name, tensor in weights:
++                order.append(("export", name))
++                yield f"hf.{name}", tensor
++
++    def _quantizer(weights):
++        for name, tensor in weights:
++            order.append(("quantize", name))
++            yield f"q.{name}", tensor
++
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead,
++        "_get_per_tensor_param",
++        lambda self, layered_summon=False, base_sync_done=False, **kw: (iter([("w", torch.ones(2))]), None),
++    )
++
++    engine = _make_engine(turbo=_StubTurbo(), quantizer=_quantizer)
++    rollout_weights, _ = engine.get_per_tensor_param()
++    assert [name for name, _ in rollout_weights] == ["q.hf.w"]
++    assert order == [("export", "w"), ("quantize", "hf.w")]
++
++    order.clear()
++    ckpt_weights, _ = engine._get_hf_export_per_tensor_param()
++    assert [name for name, _ in ckpt_weights] == ["hf.w"]
++    assert order == [("export", "w")]
++
++
++@pytest.mark.parametrize(("base_sync_done", "expect_export"), [(False, True), (True, False)])
++def test_lora_sync_exports_only_when_base_sync_not_done(monkeypatch, base_sync_done, expect_export):
++    called = []
++
++    class _StubTurbo:
++        def export_hf_weights(self, weights):
++            called.append(True)
++            return ((f"hf.{name}", tensor) for name, tensor in weights)
++
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead,
++        "_get_per_tensor_param",
++        lambda self, layered_summon=False, base_sync_done=False, **kw: (
++            iter([("w", torch.ones(1))]),
++            {"r": 8},
++        ),
++    )
++
++    engine = _make_engine(turbo=_StubTurbo())
++    weights, peft_config = engine.get_per_tensor_param(base_sync_done=base_sync_done)
++    assert peft_config == {"r": 8}
++    names = [name for name, _ in weights]
++    assert bool(called) is expect_export
++    assert names == (["hf.w"] if expect_export else ["w"])
++
++
++@pytest.mark.parametrize("turbo", [None, SimpleNamespace(), SimpleNamespace(export_hf_weights="not-callable")])
++def test_backward_compat_without_callable_export_hf_weights(monkeypatch, turbo):
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead,
++        "_get_per_tensor_param",
++        lambda self, layered_summon=False, base_sync_done=False, **kw: (iter([("w", torch.ones(1))]), None),
++    )
++
++    engine = _make_engine(turbo=turbo)
++    weights, peft_config = engine.get_per_tensor_param()
++    assert peft_config is None
++    assert [name for name, _ in weights] == ["w"]
++
++
++def test_build_fsdp_module_retains_turbo_instance(monkeypatch):
++    created = []
++
++    class _FakeFSDPTurbo:
++        def __init__(self, cfg, model):
++            self.cfg = cfg
++            self.model = model
++            created.append(self)
++
++    fake_mod = types.ModuleType("fsdp_turbo.fsdp_turbo")
++    fake_mod.FSDPTurbo = _FakeFSDPTurbo
++    fake_root = types.ModuleType("fsdp_turbo")
++    fake_root.fsdp_turbo = fake_mod
++    monkeypatch.setitem(sys.modules, "fsdp_turbo", fake_root)
++    monkeypatch.setitem(sys.modules, "fsdp_turbo.fsdp_turbo", fake_mod)
++    monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", lambda *a, **kw: None)
++
++    engine = object.__new__(FSDPTurboEngineWithLMHead)
++    engine.rank = 0
++    engine.fsdp_turbo_config = object()
++    engine.engine_config = SimpleNamespace(offload_policy=False, forward_only=False)
++    module = torch.nn.Linear(2, 2)
++
++    out = engine._build_fsdp_module(module)
++    assert out is module
++    assert len(created) == 1
++    assert engine._turbo is created[0]
+diff --git a/tests/workers/engine/test_fsdp_turbo_router_replay_on_cpu.py b/tests/workers/engine/test_fsdp_turbo_router_replay_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..174e4ddf39d72e9b6413c0f7ace7c5cdd88d39ce
+--- /dev/null
++++ b/tests/workers/engine/test_fsdp_turbo_router_replay_on_cpu.py
+@@ -0,0 +1,283 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++from tensordict import TensorDict
++
++from verl.utils.tensor import tensordict_utils as tu
++from verl.workers.engine.fsdp.fsdp_turbo_impl import FSDPTurboEngineWithLMHead
++
++
++def _nested(rows):
++    return torch.nested.as_nested_tensor(rows, layout=torch.jagged)
++
++
++def _batch_and_engine():
++    ids = [torch.arange(5), torch.arange(3), torch.arange(2)]
++    route_rows = [torch.arange(row.numel() * 6, dtype=torch.int16).view(-1, 3, 2) for row in ids]
++    # Simulate vLLM unrecorded last token and synthetic filler sample (all-zero rows).
++    route_rows[0][-1] = 0
++    route_rows[1][-1] = 0
++    route_rows[2][:] = 0
++    data = TensorDict(
++        {
++            "input_ids": _nested(ids),
++            "position_ids": _nested(ids),
++            "routed_experts": _nested(route_rows),
++            "response_mask": _nested([torch.ones(2), torch.ones(1), torch.zeros(1)]),
++        },
++        batch_size=[3],
++    )
++    tu.assign_non_tensor(data, use_remove_padding=True, enable_routing_replay=True, temperature=1.0)
++    engine = object.__new__(FSDPTurboEngineWithLMHead)
++    engine.pad_to_length = False
++    engine.mode = "train"
++    engine.use_ulysses_sp = False
++    engine.ulysses_sequence_parallel_size = 1
++    engine.engine_config = SimpleNamespace(router_replay={"mode": "R3"})
++    return data, engine, route_rows
++
++
++@pytest.mark.parametrize("pad_to_length", [None, 12])
++def test_packed_mode_aligns_and_appends_minus_one_pad_suffix(pad_to_length):
++    data, engine, route_rows = _batch_and_engine()
++    engine.pad_to_length = bool(pad_to_length)
++    engine.pad_to_length_bucket = pad_to_length or 0
++
++    inputs, output_args = engine.prepare_model_inputs(data)
++    expected_len = pad_to_length or 10
++    assert inputs["input_ids"].shape == (1, expected_len)
++    assert output_args["pad_size"] == (expected_len - 10)
++
++    packed = inputs["routed_experts"]
++    assert packed.shape == (1, expected_len, 3, 2)
++    assert packed.dtype == torch.int32
++    expected_valid = torch.cat(route_rows, dim=0).int()
++    torch.testing.assert_close(packed[0, :10], expected_valid)
++    if pad_to_length:
++        assert (packed[0, 10:] == -1).all()
++
++
++def test_packed_mode_cp_slices_non_vlm_and_keeps_global_for_vlm(monkeypatch):
++    data, engine, route_rows = _batch_and_engine()
++    engine.use_ulysses_sp = True
++    engine.ulysses_sequence_parallel_size = 2
++    engine._parallel_state = SimpleNamespace(get_cp_rank=lambda: 1)
++
++    # Non-VLM: super() already sliced input_ids to local shard length 5.
++    monkeypatch.setattr(
++        FSDPTurboEngineWithLMHead.__bases__[0],
++        "prepare_model_inputs",
++        lambda self, mb: ({"input_ids": torch.zeros((1, 5), dtype=torch.long)}, {"pad_size": 0}),
++    )
++    inputs_text, _ = engine.prepare_model_inputs(data)
++    expected_all = torch.cat(route_rows, dim=0).int()
++    assert inputs_text["routed_experts"].shape == (1, 5, 3, 2)
++    torch.testing.assert_close(inputs_text["routed_experts"][0], expected_all[5:10])
++
++    # VLM: super() keeps global length 10 so FSDPTurbo slices post-embedding.
++    monkeypatch.setattr(
++        FSDPTurboEngineWithLMHead.__bases__[0],
++        "prepare_model_inputs",
++        lambda self, mb: ({"input_ids": torch.zeros((1, 10), dtype=torch.long)}, {"pad_size": 0}),
++    )
++    inputs_vlm, _ = engine.prepare_model_inputs(data)
++    assert inputs_vlm["routed_experts"].shape == (1, 10, 3, 2)
++    torch.testing.assert_close(inputs_vlm["routed_experts"][0], expected_all)
++
++
++def test_disabled_or_invalid_inputs():
++    data, engine, _ = _batch_and_engine()
++    routes = data.pop("routed_experts")
++    tu.assign_non_tensor(data, enable_routing_replay=False)
++    inputs, _ = engine.prepare_model_inputs(data)
++    assert "routed_experts" not in inputs
++
++    tu.assign_non_tensor(data, enable_routing_replay=True)
++    with pytest.raises(ValueError, match="requires routed_experts"):
++        engine.prepare_model_inputs(data)
++
++    data["routed_experts"] = _nested([row[:-1] for row in routes.unbind()])
++    with pytest.raises(ValueError, match="absolute input token"):
++        engine.prepare_model_inputs(data)
++
++
++@pytest.mark.parametrize("router_replay_cfg", [{"mode": "R3"}, SimpleNamespace(mode="R3")])
++def test_init_turbo_config_accepts_dict_and_dataclass_router_replay(monkeypatch, router_replay_cfg):
++    pytest.importorskip("fsdp_turbo.fsdp_turbo_config")
++    parallel_state_mod = pytest.importorskip("fsdp_turbo.distributed.parallel_state")
++    device_mod = pytest.importorskip("fsdp_turbo.utils.device")
++
++    monkeypatch.setattr(device_mod, "set_accelerator_compatible", lambda: None)
++    monkeypatch.setattr(parallel_state_mod, "init_parallel_state", lambda _cfg: None)
++    monkeypatch.setattr(
++        parallel_state_mod,
++        "get_parallel_state",
++        lambda: SimpleNamespace(get_cp_group_size=lambda: 1),
++    )
++
++    engine = object.__new__(FSDPTurboEngineWithLMHead)
++    engine.engine_config = SimpleNamespace(
++        turbo_config={
++            "distributed": {
++                "router_replay_plan": {
++                    "apply_modules": ["model.layers.{*}.mlp.gate"],
++                    "num_experts": 4,
++                }
++            }
++        },
++        offload_policy=False,
++        forward_only=False,
++        router_replay=router_replay_cfg,
++    )
++    engine._init_turbo_config()
++    assert engine.fsdp_turbo_config.distributed.router_replay_plan.mode == "rollout_routing_replay"
++
++
++def test_prepare_model_inputs_uses_ulysses_parallel_group_rank_when_present(monkeypatch):
++    """Pure verl Ulysses SP must slice routes with ulysses_parallel_group rank, not _parallel_state.get_cp_rank()."""
++    from verl.workers.engine.fsdp import transformer_impl
++
++    data, engine, route_rows = _batch_and_engine()
++    expected_all = torch.cat(route_rows, dim=0).to(torch.int32)
++    engine.use_ulysses_sp = True
++    engine.ulysses_sequence_parallel_size = 2
++    fake_group = object()
++    engine.ulysses_parallel_group = fake_group
++    # Simulate pure verl Ulysses SP where FSDPTurbo's own CP size is 1 (get_cp_rank() == 0),
++    # while verl's Ulysses SP group reports rank 1.
++    engine._parallel_state = SimpleNamespace(get_cp_rank=lambda: 0)
++    monkeypatch.setattr(
++        torch.distributed,
++        "get_rank",
++        lambda group=None: 1 if group is fake_group else 0,
++    )
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead,
++        "prepare_model_inputs",
++        lambda self, mb: ({"input_ids": torch.zeros((1, 6), dtype=torch.long)}, {"pad_size": 2}),
++    )
++
++    inputs, _ = engine.prepare_model_inputs(data)
++    expected_padded = torch.cat((expected_all, torch.full((2, 3, 2), -1, dtype=torch.int32)), dim=0)
++    torch.testing.assert_close(inputs["routed_experts"][0], expected_padded[6:])
++
++
++def test_prepare_model_inputs_rejects_cp_non_divisible_and_non_nested_mismatch(monkeypatch):
++    from verl.workers.engine.fsdp import transformer_impl
++
++    data, engine, _ = _batch_and_engine()
++    # Non-divisible by cp_size=3 (total length 10 + pad_size 0 = 10).
++    engine.use_ulysses_sp = True
++    engine.ulysses_sequence_parallel_size = 3
++    engine.ulysses_parallel_group = None
++    engine._parallel_state = SimpleNamespace(get_cp_rank=lambda: 0)
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead,
++        "prepare_model_inputs",
++        lambda self, mb: ({"input_ids": torch.zeros((1, 4), dtype=torch.long)}, {"pad_size": 0}),
++    )
++    with pytest.raises(ValueError, match="not divisible by CP/SP size"):
++        engine.prepare_model_inputs(data)
++
++    # Non-nested routes with mismatched token count vs packed input_ids.
++    data2, engine2, _ = _batch_and_engine()
++    data2["routed_experts"] = torch.zeros((3, 3, 3, 2), dtype=torch.int16)  # 9 tokens != 10 packed tokens
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead,
++        "prepare_model_inputs",
++        lambda self, mb: ({"input_ids": torch.zeros((1, 10), dtype=torch.long)}, {"pad_size": 0}),
++    )
++    with pytest.raises(ValueError, match="does not match packed input_ids length"):
++        engine2.prepare_model_inputs(data2)
++
++
++def test_init_turbo_config_rejects_unsupported_mode_and_handles_forward_only_and_mismatch(monkeypatch):
++    pytest.importorskip("fsdp_turbo.fsdp_turbo_config")
++    parallel_state_mod = pytest.importorskip("fsdp_turbo.distributed.parallel_state")
++    device_mod = pytest.importorskip("fsdp_turbo.utils.device")
++
++    monkeypatch.setattr(device_mod, "set_accelerator_compatible", lambda: None)
++    monkeypatch.setattr(parallel_state_mod, "init_parallel_state", lambda _cfg: None)
++    monkeypatch.setattr(
++        parallel_state_mod,
++        "get_parallel_state",
++        lambda: SimpleNamespace(get_cp_group_size=lambda: 1),
++    )
++
++    def _make_engine(router_replay, turbo_mode="disabled", forward_only=False):
++        engine = object.__new__(FSDPTurboEngineWithLMHead)
++        engine.engine_config = SimpleNamespace(
++            turbo_config={
++                "distributed": {
++                    "router_replay_plan": {
++                        "mode": turbo_mode,
++                        "apply_modules": ["model.layers.{*}.mlp.gate"],
++                        "num_experts": 4,
++                    }
++                }
++            },
++            offload_policy=False,
++            forward_only=forward_only,
++            router_replay=router_replay,
++        )
++        return engine
++
++    # Unsupported verl mode (R2) fails fast with a clear fsdp_turbo error.
++    with pytest.raises(ValueError, match="only supports 'disabled' or 'R3'"):
++        _make_engine({"mode": "R2"})._init_turbo_config()
++
++    # Ref worker (forward_only=True) inheriting enabled turbo_config disables router_replay_plan cleanly.
++    ref_engine = _make_engine(router_replay=None, turbo_mode="rollout_routing_replay", forward_only=True)
++    ref_engine._init_turbo_config()
++    assert ref_engine.fsdp_turbo_config.distributed.router_replay_plan.mode == "disabled"
++
++    # Actor worker with enabled turbo_config but disabled verl router_replay fails fast.
++    actor_engine = _make_engine(router_replay={"mode": None}, turbo_mode="rollout_routing_replay", forward_only=False)
++    with pytest.raises(ValueError, match="router_replay.mode is 'disabled'"):
++        actor_engine._init_turbo_config()
++
++
++def test_to_cpu_and_optimizer_step_call_turbo_on_step_end(monkeypatch):
++    clip_grads_mod = pytest.importorskip("fsdp_turbo.training.clip_grads")
++    from verl.workers.engine.fsdp import transformer_impl
++
++    calls = []
++    engine = object.__new__(FSDPTurboEngineWithLMHead)
++    engine._turbo = SimpleNamespace(on_step_end=lambda: calls.append("on_step_end"))
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead, "to", lambda self, **kw: calls.append(("to", kw["device"]))
++    )
++
++    engine.to("cuda")
++    assert calls == [("to", "cuda")]
++    engine.to("cpu")
++    assert calls == [("to", "cuda"), "on_step_end", ("to", "cpu")]
++
++    # optimizer_step must also trigger _turbo.on_step_end() on both normal and non-finite grad paths.
++    param = torch.nn.Parameter(torch.zeros(1))
++    engine.module = SimpleNamespace(parameters=lambda: iter([param]))
++    engine.optimizer_config = SimpleNamespace(clip_grad=1.0)
++    engine.optimizer = SimpleNamespace(
++        step=lambda: calls.append("opt_step"),
++        zero_grad=lambda: calls.append("opt_zero"),
++    )
++    engine.scaler = None
++    monkeypatch.setattr(clip_grads_mod, "clip_grad_norm", lambda model, max_norm: 0.5)
++    calls.clear()
++    assert engine.optimizer_step() == pytest.approx(0.5)
++    assert calls == ["opt_step", "on_step_end"]
+diff --git a/tests/workers/test_fsdp_turbo_expert_export_on_cpu.py b/tests/workers/test_fsdp_turbo_expert_export_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..09bcddd96627200b8b0a850c23efff3cbcd33c2b
+--- /dev/null
++++ b/tests/workers/test_fsdp_turbo_expert_export_on_cpu.py
+@@ -0,0 +1,239 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++from datetime import timedelta
++from types import SimpleNamespace
++from unittest.mock import patch
++
++import pytest
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++from torch.distributed.device_mesh import DeviceMesh
++from torch.distributed.tensor import DTensor, Replicate, Shard, distribute_tensor
++
++from verl.workers.engine.fsdp import fsdp_turbo_impl, transformer_impl
++from verl.workers.engine.fsdp.utils.fsdp_utils import unfuse_moe_params
++from verl.workers.engine.fsdp.utils.moe_weight_export import stream_expert_weights
++
++
++def _assert_export_matches(actual, expected):
++    assert [name for name, _ in actual] == [name for name, _ in expected]
++    assert len(dict(actual)) == len(actual)
++    for (_, tensor), (_, reference) in zip(actual, expected, strict=True):
++        assert tensor.dtype == reference.dtype
++        assert tensor.is_contiguous()
++        torch.testing.assert_close(tensor, reference, rtol=0, atol=0)
++
++
++def _check_mesh_export(mesh, placements):
++    for dtype in (torch.float32, torch.bfloat16):
++        for num_experts in (1, 5, 12):
++            for suffix, shape in (
++                ("gate_up_proj", (num_experts, 6, 4)),
++                ("down_proj", (num_experts, 4, 3)),
++            ):
++                torch.manual_seed(37)
++                full = torch.randn(shape, dtype=dtype)
++                name = f"model.layers.0.mlp.experts.{suffix}"
++                dt = distribute_tensor(full, mesh, placements)
++                local = dt.to_local().transpose(1, 2).contiguous().transpose(1, 2)
++                dt = DTensor.from_local(
++                    local, mesh, placements, shape=full.shape, stride=full.stride(), run_check=False
++                )
++                before = local.clone()
++                reference = list(unfuse_moe_params([(name, dt.full_tensor())], "deepseek_v4"))
++                _assert_export_matches(reference, list(unfuse_moe_params([(name, full)], "deepseek_v4")))
++                chunk_bytes = 2 * full[0].numel() * full.element_size()
++                allocations = []
++                empty = torch.empty
++
++                def tracked_empty(*args, **kwargs):
++                    value = empty(*args, **kwargs)
++                    allocations.append(value.nbytes)
++                    return value
++
++                with (
++                    patch.object(DTensor, "full_tensor", side_effect=AssertionError("full EP all-gather")),
++                    patch.object(torch, "empty", side_effect=tracked_empty),
++                ):
++                    actual = list(stream_expert_weights(name, dt, "cpu", chunk_bytes))
++                _assert_export_matches(actual, reference)
++                torch.testing.assert_close(local, before, rtol=0, atol=0)
++                assert allocations and max(allocations) <= chunk_bytes
++
++
++def _export_worker(rank, rendezvous):
++    torch.set_num_threads(1)
++    dist.init_process_group(
++        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=4, timeout=timedelta(seconds=120)
++    )
++    try:
++        # EP sources include nonzero global ranks and non-contiguous rank sets.
++        mesh_2d = DeviceMesh("cpu", [[0, 2], [1, 3]], mesh_dim_names=("replica", "ep"))
++        mesh = mesh_2d["ep"]
++        for dtype in (torch.float32, torch.bfloat16):
++            for num_experts in (1, 3, 8):  # empty, uneven and multi-chunk owner shards
++                for suffix, shape in (
++                    ("gate_up_proj", (num_experts, 6, 4)),
++                    ("down_proj", (num_experts, 4, 3)),
++                ):
++                    torch.manual_seed(71 + rank % 2)
++                    full = torch.randn(shape, dtype=dtype)
++                    name = f"model.layers.0.mlp.experts.{suffix}"
++                    dt = distribute_tensor(full, mesh, [Shard(0)])
++                    # Exercise the CPU-offloaded, non-contiguous source as well.
++                    local = dt.to_local().transpose(1, 2).contiguous().transpose(1, 2)
++                    dt = DTensor.from_local(
++                        local, mesh, [Shard(0)], shape=full.shape, stride=full.stride(), run_check=False
++                    )
++                    before = local.clone()
++                    reference = list(unfuse_moe_params([(name, dt.full_tensor())], "deepseek_v4"))
++                    chunk_bytes = 2 * full[0].numel() * full.element_size()
++                    allocations = []
++                    empty = torch.empty
++
++                    def tracked_empty(*args, **kwargs):
++                        value = empty(*args, **kwargs)
++                        allocations.append(value.nbytes)
++                        return value
++
++                    with (
++                        patch.object(DTensor, "full_tensor", side_effect=AssertionError("full EP all-gather")),
++                        patch.object(torch, "empty", side_effect=tracked_empty),
++                    ):
++                        # Retain every yielded view: subsequent broadcasts must not overwrite it.
++                        actual = list(stream_expert_weights(name, dt, "cpu", chunk_bytes))
++                    _assert_export_matches(actual, reference)
++                    torch.testing.assert_close(local, before, rtol=0, atol=0)
++                    assert allocations and max(allocations) <= chunk_bytes
++
++        # Regression: native expert FSDP keeps Shard(1) even at E-FSDP size 1.
++        singleton_mesh = DeviceMesh("cpu", [[0, 1, 2, 3]], mesh_dim_names=("efsdp", "ep"))
++        _check_mesh_export(singleton_mesh, [Shard(1), Shard(0)])
++        trailing_singleton = DeviceMesh("cpu", [[0], [1], [2], [3]], mesh_dim_names=("ep", "efsdp"))
++        _check_mesh_export(trailing_singleton, [Shard(0), Shard(2)])
++        _check_mesh_export(mesh_2d, [Replicate(), Shard(0)])
++        # The same singleton layout inside non-contiguous EP subgroups.
++        mesh_3d = DeviceMesh("cpu", [[[0, 2]], [[1, 3]]], mesh_dim_names=("edp", "efsdp", "ep"))
++        _check_mesh_export(mesh_3d["efsdp", "ep"], [Shard(1), Shard(0)])
++
++        # Production entry point: preserve mixed keys, order, dtype, non-expert
++        # behavior with the actual two-dimensional expert placement.
++        packed = distribute_tensor(
++            torch.arange(8 * 6 * 4).reshape(8, 6, 4).float(), singleton_mesh, [Shard(1), Shard(0)]
++        )
++        down = distribute_tensor(
++            torch.arange(8 * 4 * 3).reshape(8, 4, 3).float(), singleton_mesh, [Shard(1), Shard(0)]
++        )
++        dense = distribute_tensor(torch.arange(16).reshape(4, 4).float(), mesh, [Shard(0)])
++        params = {
++            "model.layers.0.input_layernorm.weight": torch.ones(4),
++            "model.layers.0.mlp.experts.gate_up_proj": packed,
++            "model.layers.0.mlp.experts.down_proj": down,
++            "lm_head.weight": dense,
++        }
++        engine = object.__new__(fsdp_turbo_impl.FSDPTurboEngineWithLMHead)
++        engine.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4"), lora={})
++        engine.module = SimpleNamespace(state_dict=lambda: params)
++        engine._uses_fsdp2_cpu_offload_policy = False
++        engine._is_offload_param = True
++        baseline = list(unfuse_moe_params(
++            transformer_impl.FSDPEngineWithLMHead._materialize_rollout_params(engine, params, "cpu"), "deepseek_v4"
++        ))
++        original_full_tensor = DTensor.full_tensor
++
++        def only_dense_full_tensor(self, *args, **kwargs):
++            assert self.ndim != 3, "packed expert fell back to full_tensor"
++            return original_full_tensor(self, *args, **kwargs)
++
++        with (
++            patch.object(transformer_impl, "get_device_id", return_value="cpu"),
++            patch.object(transformer_impl, "fsdp_version", return_value=2),
++            patch.object(transformer_impl, "convert_weight_keys", side_effect=lambda values, _: values),
++            patch.object(transformer_impl, "log_gpu_memory_usage"),
++            patch.object(DTensor, "full_tensor", only_dense_full_tensor),
++        ):
++            exported, peft = engine._get_per_tensor_param()
++            actual = list(exported)
++        assert peft is None
++        _assert_export_matches(actual, baseline)
++
++        # Replicated and unsupported sharding are explicit, never mis-indexed.
++        name = "model.layers.0.mlp.experts.gate_up_proj"
++        full = torch.arange(3 * 6 * 4).reshape(3, 6, 4).float()
++        replicated = distribute_tensor(full, mesh, [Replicate()])
++        _assert_export_matches(list(stream_expert_weights(name, replicated, "cpu")),
++                               list(unfuse_moe_params([(name, full)], "deepseek_v4")))
++        unsupported = distribute_tensor(full, mesh, [Shard(1)])
++        with pytest.raises(NotImplementedError, match="one active Shard"):
++            list(stream_expert_weights(name, unsupported, "cpu"))
++        unsupported = distribute_tensor(full, mesh_2d, [Shard(1), Shard(0)])
++        with pytest.raises(NotImplementedError, match="one active Shard"):
++            list(stream_expert_weights(name, unsupported, "cpu"))
++        unsupported = distribute_tensor(full, mesh_2d, [Shard(0), Shard(0)])
++        with pytest.raises(NotImplementedError, match="one active Shard"):
++            list(stream_expert_weights(name, unsupported, "cpu"))
++
++        # A strided shard is a Shard subclass but has a different ownership
++        # mapping. Reject it instead of treating it as contiguous experts.
++        from torch.distributed.tensor.placement_types import _StridedShard
++
++        packed_1d = distribute_tensor(torch.arange(8 * 6 * 4).reshape(8, 6, 4).float(), mesh, [Shard(0)])
++        strided = DTensor.from_local(
++            packed_1d.to_local(), mesh, [_StridedShard(0, split_factor=2)],
++            shape=packed_1d.shape, stride=packed_1d.stride(), run_check=False,
++        )
++        with pytest.raises(NotImplementedError, match="one active Shard"):
++            list(stream_expert_weights(name, strided, "cpu"))
++
++        # An invalid local shard on one rank must make the whole EP group
++        # fail before a peer waits inside the payload broadcast.
++        local = packed.to_local()
++        if rank == 0:
++            local = local[:0]
++        malformed = DTensor.from_local(
++            local, singleton_mesh, [Shard(1), Shard(0)],
++            shape=packed.shape, stride=packed.stride(), run_check=False,
++        )
++        with pytest.raises(ValueError, match="local expert shard shape"):
++            list(stream_expert_weights(name, malformed, "cpu"))
++
++        # Other model types retain the old full materialization contract.
++        engine.model_config.hf_config.model_type = "qwen3_moe"
++        _assert_export_matches(list(engine._materialize_rollout_params(params, "cpu")),
++                               list(transformer_impl.FSDPEngineWithLMHead._materialize_rollout_params(
++                                   engine, params, "cpu")))
++    finally:
++        dist.destroy_process_group()
++
++
++def test_four_rank_expert_export(tmp_path):
++    mp.spawn(_export_worker, args=(str(tmp_path / "rendezvous"),), nprocs=4, join=True)
++
++
++@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
++def test_local_export_preserves_storage_and_values(dtype):
++    name = "model.layers.2.mlp.experts.gate_up_proj"
++    full = torch.arange(5 * 6 * 4).reshape(5, 6, 4).to(dtype)
++    before = full.clone()
++    actual = list(stream_expert_weights(name, full, "cpu", full[0].numel() * full.element_size()))
++    _assert_export_matches(actual, list(unfuse_moe_params([(name, full)], "deepseek_v4")))
++    actual[0][1].zero_()
++    torch.testing.assert_close(full, before, rtol=0, atol=0)
++
++
++def test_chunk_must_hold_one_expert():
++    with pytest.raises(ValueError, match="One expert"):
++        list(stream_expert_weights("model.layers.0.mlp.experts.down_proj", torch.ones(2, 4, 3), "cpu", 1))
+diff --git a/tests/workers/test_fsdp_turbo_model_selection_on_cpu.py b/tests/workers/test_fsdp_turbo_model_selection_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..faee24b8e510496ba6585f7deb232383d055d6c7
+--- /dev/null
++++ b/tests/workers/test_fsdp_turbo_model_selection_on_cpu.py
+@@ -0,0 +1,73 @@
++# Copyright 2026 Huawei Technologies Co., Ltd.
++# Licensed under the Apache License, Version 2.0.
++
++from types import SimpleNamespace
++
++import pytest
++
++from fsdp_turbo.models.deepseek.deepseek_v4.modeling import DeepseekV4ForCausalLM
++from fsdp_turbo.models.utils import register_model
++from verl.utils.tensor import model as model_utils
++from verl.workers.engine.fsdp import fsdp_turbo_impl, transformer_impl
++
++
++@pytest.mark.parametrize("model_name", ["", "deepseek_v4"])
++@pytest.mark.parametrize("fail", [False, True])
++def test_builtin_model_selected_without_external_library(monkeypatch, model_name, fail):
++    original = model_utils.get_hf_auto_model_class
++    engine = object.__new__(fsdp_turbo_impl.FSDPTurboEngineWithLMHead)
++    engine.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4"))
++    engine.fsdp_turbo_config = SimpleNamespace(model=SimpleNamespace(model_name_or_path=model_name))
++    engine.ulysses_sequence_parallel_size = 2
++    monkeypatch.setattr("fsdp_turbo.utils.model.set_fused_overrides", lambda *args: None)
++
++    def build(self):
++        selected = model_utils.get_hf_auto_model_class(hf_config=self.model_config.hf_config)
++        assert selected is DeepseekV4ForCausalLM
++        assert self.ulysses_sequence_parallel_size == 1
++        if fail:
++            raise RuntimeError("checkpoint failure")
++        return selected
++
++    monkeypatch.setattr(transformer_impl.FSDPEngineWithLMHead, "_build_module", build)
++    if fail:
++        with pytest.raises(RuntimeError, match="checkpoint failure"):
++            engine._build_module()
++    else:
++        assert engine._build_module() is DeepseekV4ForCausalLM
++    assert model_utils.get_hf_auto_model_class is original
++    assert engine.ulysses_sequence_parallel_size == 2
++
++
++def test_explicit_model_selection_takes_priority(monkeypatch):
++    @register_model("unit_explicit_model")
++    class ExplicitModel:
++        pass
++
++    engine = object.__new__(fsdp_turbo_impl.FSDPTurboEngineWithLMHead)
++    engine.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="deepseek_v4"))
++    engine.fsdp_turbo_config = SimpleNamespace(model=SimpleNamespace(model_name_or_path="unit_explicit_model"))
++    engine.ulysses_sequence_parallel_size = 1
++    monkeypatch.setattr("fsdp_turbo.utils.model.set_fused_overrides", lambda *args: None)
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead, "_build_module",
++        lambda self: model_utils.get_hf_auto_model_class(hf_config=self.model_config.hf_config),
++    )
++    assert engine._build_module() is ExplicitModel
++
++
++def test_unknown_model_retains_hf_selection(monkeypatch):
++    sentinel = object()
++    selector = lambda **kwargs: sentinel
++    monkeypatch.setattr(model_utils, "get_hf_auto_model_class", selector)
++    engine = object.__new__(fsdp_turbo_impl.FSDPTurboEngineWithLMHead)
++    engine.model_config = SimpleNamespace(hf_config=SimpleNamespace(model_type="unit_unknown_model"))
++    engine.fsdp_turbo_config = SimpleNamespace(model=SimpleNamespace(model_name_or_path=""))
++    engine.ulysses_sequence_parallel_size = 1
++    monkeypatch.setattr("fsdp_turbo.utils.model.set_fused_overrides", lambda *args: None)
++    monkeypatch.setattr(
++        transformer_impl.FSDPEngineWithLMHead, "_build_module",
++        lambda self: model_utils.get_hf_auto_model_class(hf_config=self.model_config.hf_config),
++    )
++    assert engine._build_module() is sentinel
++    assert model_utils.get_hf_auto_model_class is selector
+diff --git a/tests/workers/test_fsdp_turbo_rank0_loading_on_cpu.py b/tests/workers/test_fsdp_turbo_rank0_loading_on_cpu.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..424eeb0608768e9fe0ea5c23ab93b4c101c5726a
+--- /dev/null
++++ b/tests/workers/test_fsdp_turbo_rank0_loading_on_cpu.py
+@@ -0,0 +1,169 @@
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import sys
++from datetime import timedelta
++from types import SimpleNamespace
++from unittest.mock import Mock
++
++import pytest
++import torch
++import torch.distributed as dist
++import torch.multiprocessing as mp
++from torch.distributed.device_mesh import init_device_mesh
++from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
++from transformers import AutoModelForCausalLM, LlamaConfig, LlamaForCausalLM
++
++from verl.utils.tensor import model as model_utils
++from verl.workers.engine.fsdp import fsdp_turbo_impl, transformer_impl
++from verl.workers.engine.fsdp.utils import fsdp_utils
++
++
++@pytest.mark.parametrize(
++    "strategy,rank,tied,expect_meta",
++    [
++        ("fsdp_turbo", 0, False, False),
++        ("fsdp_turbo", 1, False, True),
++        ("fsdp_turbo", 16, False, True),
++        ("fsdp_turbo", 1, True, False),
++        ("fsdp", 1, False, False),
++        ("fsdp2", 1, False, False),
++    ],
++)
++@pytest.mark.parametrize("forward_only", [False, True])
++@pytest.mark.parametrize("direct_model_class", [False, True])
++def test_checkpoint_only_loaded_on_turbo_source(
++    tmp_path, monkeypatch, strategy, rank, tied, expect_meta, forward_only, direct_model_class
++):
++    config = LlamaConfig(
++        hidden_size=8,
++        intermediate_size=16,
++        num_hidden_layers=1,
++        num_attention_heads=2,
++        num_key_value_heads=2,
++        vocab_size=16,
++        tie_word_embeddings=tied,
++    )
++    original = LlamaForCausalLM(config)
++    original.save_pretrained(tmp_path)
++    model_class = LlamaForCausalLM if direct_model_class else AutoModelForCausalLM
++    factory = Mock(spec=model_class)
++    factory.from_pretrained.side_effect = model_class.from_pretrained
++    config_method = factory._from_config if direct_model_class else factory.from_config
++    config_method.side_effect = model_class._from_config if direct_model_class else model_class.from_config
++    monkeypatch.setattr(model_utils, "get_hf_auto_model_class", lambda **kwargs: factory)
++    # Emulate a mesh-local source rank: global rank 16 must still use meta.
++    monkeypatch.setattr(transformer_impl, "get_init_weight_context_manager", lambda **kwargs: lambda: torch.device("cpu"))
++    monkeypatch.setattr(transformer_impl, "apply_monkey_patch", lambda **kwargs: None)
++    engine = SimpleNamespace(
++        rank=rank,
++        engine_config=SimpleNamespace(strategy=strategy, model_dtype="fp32", forward_only=forward_only),
++        model_config=SimpleNamespace(
++            hf_config=config,
++            model_type="language_model",
++            local_path=str(tmp_path),
++            trust_remote_code=False,
++            use_liger=False,
++            fused_kernel_options=None,
++            use_fused_kernels=False,
++            enable_gradient_checkpointing=False,
++        ),
++        device_mesh=None,
++        use_remove_padding=False,
++        ulysses_sequence_parallel_size=1,
++    )
++    if expect_meta:
++        # A missing checkpoint path must not matter on a non-source rank.
++        engine.model_config.local_path = str(tmp_path / "does-not-exist")
++        factory.from_pretrained.side_effect = AssertionError("non-source rank read the checkpoint")
++    loaded = transformer_impl.FSDPEngineWithLMHead._build_module(engine)
++    assert config_method.call_count == int(expect_meta)
++    assert factory.from_pretrained.call_count == int(not expect_meta)
++    assert all(p.is_meta == expect_meta and p.dtype == torch.float32 for p in loaded.parameters())
++    if not expect_meta:
++        for name, value in loaded.state_dict().items():
++            torch.testing.assert_close(value, original.state_dict()[name], rtol=0, atol=0)
++        if tied:
++            assert loaded.lm_head.weight is loaded.model.embed_tokens.weight
++
++
++@pytest.mark.parametrize("rank", [0, 1])
++@pytest.mark.parametrize("forward_only", [False, True])
++def test_turbo_only_retains_source_state(monkeypatch, rank, forward_only):
++    module = torch.nn.Linear(4, 4)
++    source_state = module.state_dict()
++    state_dict = Mock(return_value=source_state)
++    if rank != 0:
++        state_dict.side_effect = AssertionError("non-source rank retained a full state dict")
++    monkeypatch.setattr(module, "state_dict", state_dict)
++    monkeypatch.setitem(
++        sys.modules, "fsdp_turbo.fsdp_turbo", SimpleNamespace(FSDPTurbo=lambda config, model: SimpleNamespace(model=model))
++    )
++    load = Mock()
++    monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", load)
++    engine = SimpleNamespace(
++        rank=rank,
++        fsdp_turbo_config=object(),
++        engine_config=SimpleNamespace(offload_policy=False, forward_only=forward_only),
++    )
++    assert fsdp_turbo_impl.FSDPTurboEngineWithLMHead._build_fsdp_module(engine, module) is module
++    load.assert_called_once_with(module, source_state if rank == 0 else {}, None, True if forward_only else None)
++    assert state_dict.call_count == int(rank == 0)
++    if forward_only:
++        assert engine._uses_fsdp2_cpu_offload_policy
++        assert not engine._is_offload_param and not engine._is_offload_optimizer
++
++
++class _BufferedModel(torch.nn.Module):
++    def __init__(self):
++        super().__init__()
++        self.linear = torch.nn.Linear(4, 4)
++        self.register_buffer("persistent", torch.arange(4, dtype=torch.float32))
++        self.register_buffer("rotary", torch.arange(4, dtype=torch.float32) + 7, persistent=False)
++
++
++def _broadcast_worker(rank, world_size, rendezvous_file, cpu_offload):
++    dist.init_process_group(
++        "gloo", init_method=f"file://{rendezvous_file}", rank=rank, world_size=world_size,
++        timeout=timedelta(seconds=60),
++    )
++    try:
++        torch.manual_seed(42)
++        expected = _BufferedModel()
++        expected_params = {name: param.detach().clone() for name, param in expected.named_parameters()}
++        if rank == 0:
++            model = expected
++            state = {key: value.clone() for key, value in model.state_dict().items()}
++        else:
++            with torch.device("meta"):
++                model = _BufferedModel()
++            state = {}
++        mesh = init_device_mesh("cpu", (world_size,))
++        fully_shard(model, mesh=mesh, mp_policy=MixedPrecisionPolicy(param_dtype=torch.bfloat16))
++        assert model.linear.weight.is_meta == (rank != 0)
++        fsdp_utils.get_device_id = lambda: torch.device("cpu")
++        fsdp_utils.fsdp2_load_full_state_dict(model, state, cpu_offload=cpu_offload)
++        for name, param in model.named_parameters():
++            assert param.dtype == torch.float32
++            torch.testing.assert_close(param.full_tensor(), expected_params[name], rtol=0, atol=0)
++            assert param.to_local().numel() * world_size == param.numel()
++        torch.testing.assert_close(model.persistent, torch.arange(4, dtype=torch.float32), rtol=0, atol=0)
++        torch.testing.assert_close(model.rotary, torch.arange(4, dtype=torch.float32) + 7, rtol=0, atol=0)
++    finally:
++        dist.destroy_process_group()
++
++
++@pytest.mark.parametrize("cpu_offload", [None, True])
++def test_rank0_checkpoint_broadcast_populates_meta_shards(tmp_path, cpu_offload):
++    mp.spawn(_broadcast_worker, args=(2, str(tmp_path / "rendezvous"), cpu_offload), nprocs=2, join=True)
+diff --git a/verl/utils/distributed/device.py b/verl/utils/distributed/device.py
+index bf328a48fea07af6acc1c289717824b52ce53797..8c18210d4c547f9149b3840b2e868a260d5ff38d 100644
+--- a/verl/utils/distributed/device.py
++++ b/verl/utils/distributed/device.py
+@@ -19,7 +19,9 @@ import logging
+ import os
+ import platform
+ import subprocess
++import time
+ from enum import IntEnum, unique
++from functools import lru_cache
+ 
+ import torch
+ from packaging import version
+@@ -192,8 +194,22 @@ class AscendHardwareVersion(IntEnum):
+     MAX_VERSION = 999
+ 
+ 
++def _query_npu_board(card_id: int):
++    # DCMI can transiently reject concurrent board queries with exit code 211.
++    # Preserve errors after bounded retries so unsupported devices still fail.
++    command = ["npu-smi", "info", "-t", "board", "-i", str(card_id)]
++    for attempt in range(3):
++        try:
++            return subprocess.run(command, capture_output=True, text=True, check=True)
++        except subprocess.CalledProcessError as error:
++            if error.returncode != 211 or attempt == 2:
++                raise
++            time.sleep(0.2 * (attempt + 1))
++
++
++@lru_cache(maxsize=1)
+ def get_npu_versions() -> tuple[AscendHardwareVersion, str, str]:
+-    """Get the NPU chip generation, software version and CANN toolkit version.
++    """Get and cache static NPU generation, driver and CANN toolkit versions.
+ 
+     Returns:
+         tuple[AscendHardwareVersion, str, str]: A tuple of
+@@ -220,9 +236,7 @@ def get_npu_versions() -> tuple[AscendHardwareVersion, str, str]:
+ 
+     # Check npu-smi software version
+     try:
+-        result = subprocess.run(
+-            ["npu-smi", "info", "-t", "board", "-i", "1"], capture_output=True, text=True, check=True
+-        )
++        result = _query_npu_board(1)
+     except subprocess.CalledProcessError:
+         # Card 1 not found (common in K8s with non-consecutive device IDs)
+         # Try first device from ASCEND_VISIBLE_DEVICES env var
+@@ -237,19 +251,12 @@ def get_npu_versions() -> tuple[AscendHardwareVersion, str, str]:
+ 
+         # Retry with the first available device from K8s
+         try:
+-            result = subprocess.run(
+-                ["npu-smi", "info", "-t", "board", "-i", str(npu_id)], capture_output=True, text=True, check=True
+-            )
++            result = _query_npu_board(npu_id)
+         except subprocess.CalledProcessError:
+             # On A3 machines with one-card-two-die, the device ID is a die index.
+             # Try using the physical card index (npu_id // 2) instead.
+             physical_card_id = npu_id // 2
+-            result = subprocess.run(
+-                ["npu-smi", "info", "-t", "board", "-i", str(physical_card_id)],
+-                capture_output=True,
+-                text=True,
+-                check=True,
+-            )
++            result = _query_npu_board(physical_card_id)
+ 
+     # Parse software version from output
+     software_version = None
+diff --git a/verl/workers/engine/fsdp/fsdp_turbo_impl.py b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+index 90209416f0a9c12c4a5a32aba816110549388ae0..7ecbdf8a9e475521064f9e36052e0dd0157ffde3 100644
+--- a/verl/workers/engine/fsdp/fsdp_turbo_impl.py
++++ b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+@@ -12,10 +12,14 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import gc
++from dataclasses import asdict
++from omegaconf import OmegaConf
+ from inspect import signature
+ 
+ import torch
+ 
++from verl.utils.tensor import tensordict_utils as tu
+ from verl.workers.engine.fsdp.utils.fsdp_utils import fsdp2_load_full_state_dict
+ 
+ from ..base import EngineRegistry
+@@ -24,6 +28,21 @@ from .transformer_impl import FSDPEngineWithLMHead
+ 
+ @EngineRegistry.register(model_type="language_model", backend="fsdp_turbo", device=["cuda", "npu"])
+ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
++    def _materialize_rollout_params(self, params, device):
++        if self.model_config.hf_config.model_type != "deepseek_v4":
++            yield from super()._materialize_rollout_params(params, device)
++            return
++
++        from .utils.moe_weight_export import stream_expert_weights
++
++        for name, param in params.items():
++            if name.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj")) and param.ndim == 3:
++                # Unpack before materializing: full_tensor() on the FP32 fused
++                # gate/up parameter would allocate 16 GiB on every EP rank.
++                yield from stream_expert_weights(name, param, device)
++            else:
++                yield from super()._materialize_rollout_params({name: param}, device)
++
+     def _init_device_mesh(self):
+         super()._init_device_mesh()
+         self._init_turbo_config()
+@@ -34,10 +53,38 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+         from fsdp_turbo.utils.device import set_accelerator_compatible
+ 
+         set_accelerator_compatible()
+-        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, self.engine_config.turbo_config)
++        turbo_config = self.engine_config.turbo_config
++        if OmegaConf.is_config(turbo_config):
++            turbo_config = OmegaConf.to_container(turbo_config, resolve=True)
++        self.fsdp_turbo_config = _dict_to_dataclass(FSDPTurboConfig, turbo_config)
++        from fsdp_turbo.ops.registry import set_ops_backend_config
++        set_ops_backend_config(self.fsdp_turbo_config.ops)
+         self.fsdp_turbo_config.distributed.fsdp_plan.cpu_offload = (
+             self.engine_config.offload_policy or self.engine_config.forward_only
+         )
++        rr_cfg = getattr(self.engine_config, "router_replay", None)
++        rr_mode = (
++            rr_cfg.get("mode", "disabled") if hasattr(rr_cfg, "get") else getattr(rr_cfg, "mode", "disabled")
++        ) or "disabled"
++        if rr_mode != "disabled":
++            if rr_mode not in ("R3", "rollout_routing_replay"):
++                raise ValueError(
++                    f"Unsupported fsdp_turbo router_replay.mode: {rr_mode!r}; "
++                    "FSDPTurboEngineWithLMHead only supports 'disabled' or 'R3' ('rollout_routing_replay')."
++                )
++            self.fsdp_turbo_config.distributed.router_replay_plan.mode = "rollout_routing_replay"
++            self.fsdp_turbo_config.validate_router_replay_config()
++        elif self.fsdp_turbo_config.distributed.router_replay_plan.enabled:
++            if getattr(self.engine_config, "forward_only", False):
++                # Ref workers may inherit the actor's turbo_config with router_replay_plan enabled
++                # while keeping verl router_replay disabled.
++                self.fsdp_turbo_config.distributed.router_replay_plan.mode = "disabled"
++            else:
++                raise ValueError(
++                    "fsdp_config.turbo_config.distributed.router_replay_plan.mode is enabled, "
++                    "but actor fsdp_config.router_replay.mode is 'disabled'. "
++                    "Set +actor_rollout_ref.actor.fsdp_config.router_replay.mode=R3 so verl passes routed_experts."
++                )
+         init_parallel_state(self.fsdp_turbo_config)
+         self._parallel_state = get_parallel_state()
+         if self._is_cp_enabled():
+@@ -50,7 +97,11 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+         import verl.utils.tensor.model as verl_model_utils
+ 
+         set_fused_overrides(self.model_config.hf_config, self.fsdp_turbo_config)
+-        turbo_model_cls = get_model_by_name(self.fsdp_turbo_config.model.model_name_or_path)
++        self.model_config.hf_config.ops = asdict(self.fsdp_turbo_config.ops)
++        model_name = self.fsdp_turbo_config.model.model_name_or_path
++        if not model_name:
++            model_name = self.model_config.hf_config.model_type
++        turbo_model_cls = get_model_by_name(model_name)
+         _orig_get_class = verl_model_utils.get_hf_auto_model_class
+         if turbo_model_cls is not None:
+             verl_model_utils.get_hf_auto_model_class = lambda **kw: turbo_model_cls
+@@ -69,10 +120,16 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+     def _build_fsdp_module(self, module):
+         from fsdp_turbo.fsdp_turbo import FSDPTurbo
+ 
+-        full_state = module.state_dict()
+-        module = FSDPTurbo(self.fsdp_turbo_config, module).model
++        # The checkpoint loader broadcasts from global rank 0. Other ranks
++        # only need the model structure until their local shards are filled.
++        full_state = module.state_dict() if self.rank == 0 else {}
++        self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
++        module = self._turbo.model
+         try:
+-            self.pass_packed_cu_seqlens = "cu_seqlens" in signature(module.forward).parameters
++            native_deepseek_cp = self.model_config.hf_config.model_type == "deepseek_v4" and self._is_cp_enabled()
++            self.pass_packed_cu_seqlens = (
++                not native_deepseek_cp and "cu_seqlens" in signature(module.forward).parameters
++            )
+         except (TypeError, ValueError):
+             self.pass_packed_cu_seqlens = False
+         offload_policy = None
+@@ -83,8 +140,75 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+             self._uses_fsdp2_cpu_offload_policy = True
+         fsdp2_load_full_state_dict(module, full_state, None, offload_policy)
+ 
++        # Drop the full CPU checkpoint before the reference/rollout is built.
++        del full_state
++        gc.collect()
++
+         return module
+ 
++    def _get_per_tensor_param(self, layered_summon=False, base_sync_done=False, **kwargs):
++        weights, peft_config = super()._get_per_tensor_param(
++            layered_summon=layered_summon, base_sync_done=base_sync_done, **kwargs
++        )
++        export_weights = getattr(getattr(self, "_turbo", None), "export_hf_weights", None)
++        if callable(export_weights) and (peft_config is None or not base_sync_done):
++            weights = export_weights(weights)
++        return weights, peft_config
++
++    def prepare_model_inputs(self, micro_batch):
++        model_inputs, output_args = super().prepare_model_inputs(micro_batch)
++        if not tu.get_non_tensor_data(micro_batch, "enable_routing_replay", default=False):
++            return model_inputs, output_args
++
++        routes = micro_batch.get("routed_experts")
++        if routes is None:
++            raise ValueError(
++                "Rollout routing replay requires routed_experts from rollout.enable_rollout_routing_replay=True"
++            )
++        input_ids = micro_batch["input_ids"]
++        if routes.is_nested:
++            if (
++                routes.ndim != 4
++                or not input_ids.is_nested
++                or not torch.equal(routes.offsets().to(input_ids.offsets().device), input_ids.offsets())
++            ):
++                raise ValueError(
++                    "Rollout routing replay requires routed_experts aligned with the absolute input token positions"
++                )
++        elif routes.ndim < 3:
++            raise ValueError(
++                "Rollout routing replay requires routed_experts with at least 3 dimensions (..., num_layers, top_k)"
++            )
++
++        packed_tokens = model_inputs["input_ids"]
++        targets = (routes.values() if routes.is_nested else routes.reshape(-1, *routes.shape[-2:])).to(
++            device=packed_tokens.device, dtype=torch.int32
++        )
++        pad_size = int(output_args.get("pad_size", 0))
++        if pad_size:
++            targets = torch.cat((targets, targets.new_full((pad_size, *targets.shape[1:]), -1)), dim=0)
++        # Non-VLM CP already sliced input_ids; VLM slices post-embedding inside FSDPTurbo.
++        if self.use_ulysses_sp and packed_tokens.shape[1] != targets.shape[0]:
++            cp_size = self.ulysses_sequence_parallel_size
++            if targets.shape[0] % cp_size != 0:
++                raise ValueError(
++                    f"Rollout routing replay routes length ({targets.shape[0]}) is not divisible by "
++                    f"CP/SP size ({cp_size})."
++                )
++            if getattr(self, "ulysses_parallel_group", None) is not None:
++                cp_rank = torch.distributed.get_rank(self.ulysses_parallel_group)
++            else:
++                cp_rank = self._parallel_state.get_cp_rank()
++            chunk = targets.shape[0] // cp_size
++            targets = targets.narrow(0, cp_rank * chunk, chunk).contiguous()
++        if packed_tokens.shape[1] != targets.shape[0]:
++            raise ValueError(
++                f"Rollout routing replay routes length ({targets.shape[0]}) does not match "
++                f"packed input_ids length ({packed_tokens.shape[1]})."
++            )
++        model_inputs["routed_experts"] = targets.unsqueeze(0)
++        return model_inputs, output_args
++
+     def _is_cp_enabled(self):
+         return self._parallel_state.get_cp_group_size() > 1
+ 
+@@ -155,16 +279,25 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+         grad_norm_value = clip_grad_norm(model=self.module, max_norm=self.optimizer_config.clip_grad)
+         grad_norm = torch.tensor(grad_norm_value, device=next(self.module.parameters()).device, dtype=torch.float32)
+ 
+-        if scaler is not None:
+-            # scaler handles inf/nan skipping internally via _check_inf_per_device.
+-            scaler.step(self.optimizer)
+-            scaler.update()
+-        else:
+-            # if grad_norm is not finite, skip the update
+-            if not torch.isfinite(grad_norm):
+-                print(f"WARN: grad_norm is not finite: {grad_norm}")
+-                self.optimizer.zero_grad()
++        try:
++            if scaler is not None:
++                # scaler handles inf/nan skipping internally via _check_inf_per_device.
++                scaler.step(self.optimizer)
++                scaler.update()
+             else:
+-                self.optimizer.step()
++                # if grad_norm is not finite, skip the update
++                if not torch.isfinite(grad_norm):
++                    print(f"WARN: grad_norm is not finite: {grad_norm}")
++                    self.optimizer.zero_grad()
++                else:
++                    self.optimizer.step()
++        finally:
++            if getattr(self, "_turbo", None) is not None:
++                self._turbo.on_step_end()
+ 
+         return grad_norm.item()
++
++    def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
++        if device == "cpu" and getattr(self, "_turbo", None) is not None:
++            self._turbo.on_step_end()
++        return super().to(device=device, model=model, optimizer=optimizer, grad=grad)
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index b3b7d0f4732a96cb4c5c134d11c9a7633fcf95a1..f2e009e8d0afa4f3b61b2c03317db7a0a892a62c 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -286,18 +286,50 @@ class FSDPEngine(BaseEngine):
+             use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
+         )
+ 
++        # Turbo broadcasts the checkpoint from global rank 0 after sharding.
++        # from_pretrained still reads/materializes weights inside a meta init
++        # context, so non-source ranks must construct from config instead.
++        # Keep tied embeddings on the existing path to preserve their aliases.
++        turbo_meta_init = (
++            self.engine_config.strategy == "fsdp_turbo"
++            and self.model_config.model_type == "language_model"
++            and not self.model_config.hf_config.tie_word_embeddings
++            and self.rank != 0
++        )
++        if turbo_meta_init:
++            from accelerate import init_empty_weights
++
++            # A mesh-local rank 0 is not necessarily the global source rank.
++            init_context = init_empty_weights
++
+         with init_context(), warnings.catch_warnings():
+             warnings.simplefilter("ignore")
+ 
+             if self.model_config.model_type == "language_model":
+                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
+ 
+-                module = auto_class.from_pretrained(
+-                    pretrained_model_name_or_path=self.model_config.local_path,
+-                    torch_dtype=torch_dtype,
+-                    config=self.model_config.hf_config,
+-                    trust_remote_code=self.model_config.trust_remote_code,
+-                )
++                if turbo_meta_init:
++                    from_config = getattr(auto_class, "from_config", None)
++                    if from_config is not None:
++                        module = from_config(
++                            config=self.model_config.hf_config,
++                            torch_dtype=torch_dtype,
++                            trust_remote_code=self.model_config.trust_remote_code,
++                        )
++                    else:
++                        # Turbo's registry may return a PreTrainedModel class
++                        # instead of an AutoModel class or a model factory.
++                        module = auto_class._from_config(
++                            config=self.model_config.hf_config,
++                            torch_dtype=torch_dtype,
++                        )
++                else:
++                    module = auto_class.from_pretrained(
++                        pretrained_model_name_or_path=self.model_config.local_path,
++                        torch_dtype=torch_dtype,
++                        config=self.model_config.hf_config,
++                        trust_remote_code=self.model_config.trust_remote_code,
++                    )
+ 
+                 # Strip sub-modules listed in _verl_strip_modules (e.g.
+                 # talker / code2wav for Qwen3-Omni Thinker-only training).
+@@ -1036,18 +1068,17 @@ class FSDPEngine(BaseEngine):
+             per_tensor_param = params.items()
+         else:
+             device = get_device_id()  # used when fsdp2 set cpu_offload_policy
+-            per_tensor_param = (
+-                (
+-                    name,
+-                    param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param,
+-                )
+-                for name, param in params.items()
+-            )
++            per_tensor_param = self._materialize_rollout_params(params, device)
+             per_tensor_param = unfuse_moe_params(per_tensor_param, self.model_config.hf_config.model_type)
+ 
+         peft_config_dict = peft_config.to_dict() if peft_config is not None else None
+         return per_tensor_param, peft_config_dict
+ 
++    def _materialize_rollout_params(self, params, device):
++        """Materialize one state-dict entry at a time for rollout export."""
++        for name, param in params.items():
++            yield name, param.to(device, non_blocking=True).full_tensor() if isinstance(param, DTensor) else param
++
+     def _merged_lora_per_tensor_param(self):
+         """Stream merged (base + LoRA) weights for rollout weight sync.
+ 
+diff --git a/verl/workers/engine/fsdp/utils/moe_weight_export.py b/verl/workers/engine/fsdp/utils/moe_weight_export.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..cf1ab983639c8e9db46a8e5fcffb9ce69842e6e2
+--- /dev/null
++++ b/verl/workers/engine/fsdp/utils/moe_weight_export.py
+@@ -0,0 +1,108 @@
++# Copyright (c) 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++import math
++
++import torch
++import torch.distributed as dist
++from torch.distributed.tensor import DTensor, Replicate, Shard
++
++
++@torch.no_grad()
++def stream_expert_weights(name, param, device, max_chunk_bytes=512 * 1024 * 1024):
++    """Export EP-sharded packed experts in HF order without a full EP all-gather.
++
++    Supports one active Shard(0) mesh axis, plus replicated and singleton
++    axes. In particular, FSDPTurbo retains (Shard(1), Shard(0)) on a
++    (1, EP) mesh even with expert-FSDP size 1. The singleton axis does not
++    partition storage. Multiple active shard axes and non-expert sharding
++    fail explicitly rather than silently exporting incorrect expert IDs.
++    No casting, reduction, mutation or reuse of yielded storage is performed.
++    Each communication buffer is bounded by max_chunk_bytes (one expert must
++    fit). All ranks must consume the iterator in the same state-dict order.
++    """
++    gate_up = name.endswith(".mlp.experts.gate_up_proj")
++    if param.ndim != 3 or not (gate_up or name.endswith(".mlp.experts.down_proj")):
++        raise ValueError(f"Expected a packed expert parameter, got {name}: {param.shape}")
++    if gate_up and param.shape[1] % 2:
++        raise ValueError(f"Uneven gate/up dimension for {name}: {param.shape}")
++    expert_bytes = math.prod(param.shape[1:]) * param.element_size()
++    if expert_bytes == 0 or max_chunk_bytes < expert_bytes:
++        raise ValueError(f"One expert in {name} needs {expert_bytes} bytes; chunk limit is {max_chunk_bytes}")
++    experts_per_chunk = max_chunk_bytes // expert_bytes
++    num_experts = param.shape[0]
++    group = None
++    shard_rank, shard_count = 0, 1
++    local = param
++    if isinstance(param, DTensor):
++        mesh = param.device_mesh
++        shard_axes = []
++        supported = True
++        for axis, placement in enumerate(param.placements):
++            if isinstance(placement, Replicate):
++                continue
++            # Shard subclasses (e.g. _StridedShard) can change ownership.
++            if type(placement) is not Shard:
++                supported = False
++                break
++            if mesh.size(axis) == 1:
++                continue
++            if placement.dim != 0:
++                supported = False
++                break
++            shard_axes.append(axis)
++        if not supported or len(shard_axes) > 1:
++            raise NotImplementedError(
++                "Chunked expert export requires at most one active Shard(0) axis "
++                f"with replicated or singleton remaining axes: {name}, "
++                f"mesh_shape={tuple(mesh.shape)}, placements={param.placements}"
++            )
++        local = param.to_local()
++        if shard_axes:
++            group = mesh.get_group(shard_axes[0])
++            shard_rank, shard_count = dist.get_rank(group), dist.get_world_size(group)
++
++    # DTensor Shard uses torch.chunk semantics, including empty tail ranks.
++    shard_size = (num_experts + shard_count - 1) // shard_count
++    local_count = max(0, min(shard_size, num_experts - shard_rank * shard_size))
++    expected_shape = (local_count, *param.shape[1:])
++    invalid = torch.tensor([int(tuple(local.shape) != expected_shape)], dtype=torch.int32, device=device)
++    if group is not None:
++        dist.all_reduce(invalid, op=dist.ReduceOp.MAX, group=group)
++    if invalid.item():
++        raise ValueError(f"Unexpected local expert shard shape while exporting {name}")
++    del invalid
++
++    base = name.rsplit(".", 1)[0]
++    for owner in range(shard_count):
++        start = owner * shard_size
++        count = max(0, min(shard_size, num_experts - start))
++        for offset in range(0, count, experts_per_chunk):
++            size = min(experts_per_chunk, count - offset)
++            # Allocate fresh storage: consumers may still hold a view of the
++            # previous block or have an asynchronous IPC bucket copy in flight.
++            block = torch.empty((size, *param.shape[1:]), dtype=param.dtype, device=device)
++            if owner == shard_rank:
++                block.copy_(local.narrow(0, offset, size))
++            if group is not None:
++                dist.broadcast(block, src=dist.get_global_rank(group, owner), group=group)
++            for index in range(size):
++                expert_id = start + offset + index
++                if gate_up:
++                    middle = param.shape[1] // 2
++                    yield f"{base}.{expert_id}.gate_proj.weight", block[index, :middle].contiguous()
++                    yield f"{base}.{expert_id}.up_proj.weight", block[index, middle:].contiguous()
++                else:
++                    yield f"{base}.{expert_id}.down_proj.weight", block[index].contiguous()
++            del block
+diff --git a/verl/workers/engine_workers.py b/verl/workers/engine_workers.py
+index 0f19ca8ddfbcfaae445d59fc50b95e355bc625bb..6e32d578c85421cfeb678f39984e126dc0981638 100644
+--- a/verl/workers/engine_workers.py
++++ b/verl/workers/engine_workers.py
+@@ -121,7 +121,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
+ 
+         from verl.workers.engine import BaseEngine, EngineRegistry
+ 
+-        initialize_global_process_group_ray(timeout_second=None)
++        if config.engine_config is not None and config.engine_config.strategy == "fsdp_turbo":
++            initialize_global_process_group_ray(timeout_second=600)
++        else:
++            initialize_global_process_group_ray(timeout_second=None)
+ 
+         set_numa_affinity()
+ 
+@@ -535,12 +538,12 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
+         else:
+             tool_config = None
+ 
+-        # Router replay is supported on the megatron engine and on the veomni
+-        # engine. Both expose `router_replay` on their per-strategy engine
+-        # config (the field lives on the shared `EngineConfig` base).
++        # Per-strategy engine configs inherit router_replay from EngineConfig.
+         actor_strategy = self.config.actor.strategy
+         if actor_strategy == "megatron":
+             rr_mode = self.config.actor.megatron.router_replay.mode
++        elif actor_strategy == "fsdp_turbo":
++            rr_mode = (self.config.actor.fsdp_config.get("router_replay") or {}).get("mode") or "disabled"
+         elif actor_strategy == "veomni":
+             rr_mode = self.config.actor.veomni.router_replay.mode
+         else:
+
+base-commit: 236579c1cbc9c59aec85e57b9814a5fe1890c3c7
+
+From 3a357c7728e7f2caeb86862eb802a60e6fb74200 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Sat, 19 Dec 2026 02:45:41 +0000
+Subject: [PATCH 2/2] fix(fsdp): retain global TND boundaries through fused LM
+ head and local R3 routing
+
+Assisted-by: OpenAI Codex
+Signed-off-by: Codex <codex@localhost>
+---
+ docs/advance/fsdp_turbo_backend.rst           |  9 ++++
+ .../test_fsdp_turbo_router_replay_on_cpu.py   | 53 +++++++++++++++++++
+ verl/workers/engine/fsdp/fsdp_turbo_impl.py   | 18 ++++---
+ verl/workers/engine/fsdp/transformer_impl.py  |  2 +-
+ 4 files changed, 74 insertions(+), 8 deletions(-)
+
+diff --git a/docs/advance/fsdp_turbo_backend.rst b/docs/advance/fsdp_turbo_backend.rst
+index 1f14d07497f3e0a0389b1de02c65a17190a183de..cf375503f605e90ca7241a1180b15b6eeb9ef559 100644
+--- a/docs/advance/fsdp_turbo_backend.rst
++++ b/docs/advance/fsdp_turbo_backend.rst
+@@ -285,6 +285,15 @@ Source of truth
+ * ``.github/workflows/nightly_ascend.yml``: NPU nightly CI workflow (turbo job
+   ``nightlyCI_grpo_qwen3_5_2b_fsdp_turbo_vllm_ascend``, scheduled daily).
+ 
++Packed attention with native context parallelism
++-------------------------------------------------
++
++With padding removed, a model declaring ``_verl_accepts_packed_cu_seqlens = True``
++receives global cumulative token offsets even when the fused LM head hides
++the forward signature. The offsets include a separate trailing document
++for alignment padding. R3 expert routes remain aligned to the local CP shard.
++Older DeepSeek V4 models without this capability keep position-based CP.
++
+ Rollout Routing Replay
+ ----------------------
+ 
+diff --git a/tests/workers/engine/test_fsdp_turbo_router_replay_on_cpu.py b/tests/workers/engine/test_fsdp_turbo_router_replay_on_cpu.py
+index 174e4ddf39d72e9b6413c0f7ace7c5cdd88d39ce..95a9350e2750ce8a91582be2c13fadc042539362 100644
+--- a/tests/workers/engine/test_fsdp_turbo_router_replay_on_cpu.py
++++ b/tests/workers/engine/test_fsdp_turbo_router_replay_on_cpu.py
+@@ -12,13 +12,18 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import sys
+ from types import SimpleNamespace
++from unittest.mock import Mock
+ 
+ import pytest
+ import torch
+ from tensordict import TensorDict
+ 
+ from verl.utils.tensor import tensordict_utils as tu
++from verl.workers.engine.fsdp import fsdp_turbo_impl
++from verl.workers.engine.fsdp.models import fused_kernel
++from verl.workers.engine.fsdp.utils import ulysses
+ from verl.workers.engine.fsdp.fsdp_turbo_impl import FSDPTurboEngineWithLMHead
+ 
+ 
+@@ -281,3 +286,51 @@ def test_to_cpu_and_optimizer_step_call_turbo_on_step_end(monkeypatch):
+     calls.clear()
+     assert engine.optimizer_step() == pytest.approx(0.5)
+     assert calls == ["opt_step", "on_step_end"]
++
++
++@pytest.mark.parametrize("opt_in", [True, False])
++@pytest.mark.parametrize("fused", [True, False])
++def test_cp_replay_keeps_global_boundaries_and_local_routes(monkeypatch, opt_in, fused):
++    class Model(torch.nn.Module):
++        def forward(self, input_ids, cu_seqlens=None, **kwargs):
++            return self.model(input_ids=input_ids, cu_seqlens=cu_seqlens, **kwargs)
++
++    data, engine, rows = _batch_and_engine()
++    tu.assign_non_tensor(data, use_fused_kernels=fused)
++    model = Model()
++    model.config = SimpleNamespace(model_type="deepseek_v4")
++    model.model = Mock(return_value=(torch.zeros(1, 3, 4),))
++    model.lm_head = torch.nn.Linear(4, 8)
++    if opt_in:
++        model._verl_accepts_packed_cu_seqlens = True
++    fused_kernel.patch_forward_with_backends(model, use_fused_kernels=fused, fused_kernels_backend="triton")
++    head = Mock(return_value=(torch.zeros(1, 3), None, torch.zeros(1, 3)))
++    monkeypatch.setattr(fused_kernel, "compute_fused_log_probs_and_entropy", head)
++    monkeypatch.setitem(
++        sys.modules, "fsdp_turbo.fsdp_turbo", SimpleNamespace(FSDPTurbo=lambda config, model: SimpleNamespace(model=model))
++    )
++    monkeypatch.setattr(fsdp_turbo_impl, "fsdp2_load_full_state_dict", Mock())
++    engine.rank = 1
++    engine.model_config = SimpleNamespace(hf_config=model.config)
++    engine.engine_config.offload_policy = False
++    engine.engine_config.forward_only = False
++    engine.fsdp_turbo_config = object()
++    engine.use_ulysses_sp = True
++    engine.ulysses_sequence_parallel_size = 4
++    engine._parallel_state = SimpleNamespace(get_cp_rank=lambda: 1, get_cp_group_size=lambda: 4)
++    monkeypatch.setattr(ulysses, "dist", SimpleNamespace(get_world_size=lambda group: 4))
++    monkeypatch.setattr(ulysses, "get_ulysses_sequence_parallel_rank", lambda: 1)
++    engine.module = engine._build_fsdp_module(model)
++    inputs, output_args = engine.prepare_model_inputs(data)
++    assert output_args["pad_size"] == 2
++    assert inputs["input_ids"].tolist() == [[3, 4, 0]]
++    assert ("cu_seqlens" in inputs) == opt_in
++    engine.module(**inputs)
++    backbone = model.model.call_args.kwargs
++    torch.testing.assert_close(backbone["routed_experts"][0], torch.cat(rows).int()[3:6])
++    if opt_in:
++        assert backbone["cu_seqlens"].tolist() == [0, 5, 8, 10, 12]
++        assert backbone["cu_seqlens_cpu"].tolist() == [0, 5, 8, 10, 12]
++    if fused:
++        head.assert_called_once()
++        assert head.call_args.args[2].tolist() == [[4, 0, 1]]
+diff --git a/verl/workers/engine/fsdp/fsdp_turbo_impl.py b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+index 7ecbdf8a9e475521064f9e36052e0dd0157ffde3..bc655935737a4df7237977655bc715082bb52016 100644
+--- a/verl/workers/engine/fsdp/fsdp_turbo_impl.py
++++ b/verl/workers/engine/fsdp/fsdp_turbo_impl.py
+@@ -123,15 +123,19 @@ class FSDPTurboEngineWithLMHead(FSDPEngineWithLMHead):
+         # The checkpoint loader broadcasts from global rank 0. Other ranks
+         # only need the model structure until their local shards are filled.
+         full_state = module.state_dict() if self.rank == 0 else {}
++        # Fused LM heads accept packed boundaries through **kwargs.
++        accepts_packed = getattr(module, "_verl_accepts_packed_cu_seqlens", False) is True
+         self._turbo = FSDPTurbo(self.fsdp_turbo_config, module)
+         module = self._turbo.model
+-        try:
+-            native_deepseek_cp = self.model_config.hf_config.model_type == "deepseek_v4" and self._is_cp_enabled()
+-            self.pass_packed_cu_seqlens = (
+-                not native_deepseek_cp and "cu_seqlens" in signature(module.forward).parameters
+-            )
+-        except (TypeError, ValueError):
+-            self.pass_packed_cu_seqlens = False
++        self.pass_packed_cu_seqlens = accepts_packed
++        if not accepts_packed:
++            try:
++                explicit = "cu_seqlens" in signature(module.forward).parameters
++            except (TypeError, ValueError):
++                explicit = False
++            if explicit:
++                native_deepseek_cp = self.model_config.hf_config.model_type == "deepseek_v4" and self._is_cp_enabled()
++                self.pass_packed_cu_seqlens = not native_deepseek_cp
+         offload_policy = None
+         if self.engine_config.offload_policy or self.engine_config.forward_only:
+             self._is_offload_param = False
+diff --git a/verl/workers/engine/fsdp/transformer_impl.py b/verl/workers/engine/fsdp/transformer_impl.py
+index f2e009e8d0afa4f3b61b2c03317db7a0a892a62c..c23cf595b217b6da53367d1611e3b135682eff57 100644
+--- a/verl/workers/engine/fsdp/transformer_impl.py
++++ b/verl/workers/engine/fsdp/transformer_impl.py
+@@ -1298,7 +1298,7 @@ class FSDPEngineWithLMHead(FSDPEngine):
+             if packed_cu_seqlens is not None and pass_packed_cu_seqlens:
+                 model_cu_seqlens = packed_cu_seqlens
+                 if output_args["pad_size"]:
+-                    padded_total = int(model_cu_seqlens[-1].item()) + int(output_args["pad_size"])
++                    padded_total = input_ids.values().size(0) + output_args["pad_size"]
+                     model_cu_seqlens = torch.cat(
+                         [
+                             model_cu_seqlens,
