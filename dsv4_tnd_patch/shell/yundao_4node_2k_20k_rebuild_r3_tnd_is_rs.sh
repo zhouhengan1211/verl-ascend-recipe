@@ -19,7 +19,7 @@ export PYTHONPATH=${FSDP_TURBO_REPO}:${VERL_DIR}:${PYTHONPATH}
 # outer launcher; PYTHONPATH alone is not sufficient when the child derives
 # WORKING_DIR and runtime_env from VERL_DIR.
 
-# export ASCEND_PROCESS_LOG_PATH="/efs_rl/z00886395/log-dsv4-4node/plog-$(date -u -d '+8 hours' +'%Y%m%d_%H%M%S')"
+export ASCEND_PROCESS_LOG_PATH="/efs_rl/z00886395/log-dsv4-4node/plog-$(date -u -d '+8 hours' +'%Y%m%d_%H%M%S')"
 export MEMORY_LOG_PATH="/efs_rl/z00886395/log-dsv4-4node/memory/$(date -u -d '+8 hours' +'%Y%m%d_%H%M%S')"
 export VERL_HOST_MEMORY_DEBUG="${VERL_HOST_MEMORY_DEBUG:-0}"
 export VERL_HOST_MEMORY_DEBUG_MAX_UPDATES="${VERL_HOST_MEMORY_DEBUG_MAX_UPDATES:-0}"

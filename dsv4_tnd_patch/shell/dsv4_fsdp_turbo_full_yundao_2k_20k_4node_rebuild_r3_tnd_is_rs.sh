@@ -175,6 +175,16 @@ MODEL=(
 )
 
 ACTOR=(
+    "++${ACTOR_TURBO}.ops.mhc_pre_sinkhorn=ascendc"
+    "++${ACTOR_TURBO}.ops.mhc_post=ascendc"
+    "++${ACTOR_TURBO}.ops.clipped_swiglu=ascendc"
+    "++${ACTOR_TURBO}.ops.rope=ascendc"
+    "++${ACTOR_TURBO}.ops.rms_norm=ascendc"
+    "++${ACTOR_TURBO}.ops.lightning_indexer_v2=ascendc"
+    "++${ACTOR_TURBO}.ops.sparse_flash_mla=ascendc"
+    "++${ACTOR_TURBO}.ops.inplace_rope=eager"
+    "++${ACTOR_TURBO}.ops.partial_rope=eager"
+    "++${ACTOR_TURBO}.ops.einsum=eager"
     actor_rollout_ref.actor.optim.lr=1e-6
     actor_rollout_ref.actor.optim.optimizer_impl=fsdp_turbo.memory.swap_optimizer
     actor_rollout_ref.actor.optim.optimizer=AdamWSwap
@@ -193,8 +203,6 @@ ACTOR=(
     '+actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.router_replay_plan.apply_modules=["model.layers.{*}.mlp"]'
     +actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.router_replay_plan.num_experts=256
     +actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.router_replay_plan.routes_pre_sharded=True
-    "actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.num_to_forward_prefetch=0"
-    "actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.num_to_backward_prefetch=0"
     "actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.reduce_dtype=fp32"
     "${ACTOR_TURBO}.distributed.fsdp_plan.param_dtype=bf16"
     "${ACTOR_TURBO}.distributed.fully_shard_parallel_size=${fsdp_size}"
@@ -205,10 +213,19 @@ ACTOR=(
     "+${ACTOR_TURBO}.distributed.fsdp_plan.hook_modules=${HOOK_MODULES}"
     "+${ACTOR_TURBO}.distributed.ep_plan.apply_modules=${EXPERT_APPLY_MODULES}"
     "+${ACTOR_TURBO}.distributed.ep_plan.dispatcher=${ep_dispatcher}"
+    "+${ACTOR_TURBO}.distributed.ep_plan.use_fused_ops=True"
+    "+${ACTOR_TURBO}.distributed.ep_plan.use_swiglu=True"
+    "+${ACTOR_TURBO}.distributed.ep_plan.reuse_dispatch_splits=True"
     # "+${ACTOR_TURBO}.model.skip_weight_load=True"
     # "+${ACTOR_TURBO}.distributed.ep_plan.fixed_router=True"
     "+${ACTOR_TURBO}.memory.recompute=True"
     "++${ACTOR_TURBO}.distributed.cp_plan.kv_allgather_native=True"
+
+    "actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.num_to_forward_prefetch=1"
+    "actor_rollout_ref.actor.fsdp_config.turbo_config.distributed.fsdp_plan.num_to_backward_prefetch=1"
+    "+${ACTOR_TURBO}.distributed.fsdp_plan.prefetch_wait_a2a=True"
+    "+${ACTOR_TURBO}.distributed.fsdp_plan.backward_prefetch_on_moe_input=True"
+    "+${ACTOR_TURBO}.distributed.ep_plan.enable_efsdp_prefetch=True"
 
     # FSDPTurbo CP
     "${ACTOR_TURBO}.distributed.ulysses_parallel_size=${SP_SIZE}"
